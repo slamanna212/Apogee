@@ -54,6 +54,10 @@ bytes = "=1.12.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "=3.6.3", features = ["sync-secret-service"] }
+# Native PulseAudio protocol (pure Rust, no system library): cpal's default host then
+# prefers Pulse - which PipeWire desktops serve via pipewire-pulse - and falls back to ALSA
+# only where no Pulse server is running. Avoids the PipeWire ALSA plugin's buffering quirks.
+cpal = { version = "=0.18.2", features = ["pulseaudio"] }
 notify-rust = "=4.18.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]

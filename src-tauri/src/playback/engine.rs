@@ -27,7 +27,7 @@
 //! so a callback-confirmation-vs-timeout race can never produce two contradictory outcomes
 //! for the same attempt (see the module tests).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,9 +35,9 @@ use apogee_playback_core::analysis::{SpectrumAnalyzer, BAND_COUNT};
 use apogee_playback_core::dsp::{ControlUpdate, EqCoefficients};
 use apogee_playback_core::output::{
     control_channel, pcm_ring, BufferState, BufferStateFlag, ControlProducer, ConversionStage,
-    GatedConsumer, OutputFormat, RingConsumer, RingProducer,
+    DriftController, GatedConsumer, OutputFormat, RingConsumer, RingProducer,
 };
-use apogee_playback_core::pipeline::Pipeline;
+use apogee_playback_core::pipeline::{Pipeline, SourceEvent};
 use apogee_playback_core::session::{BufferingReason, ErrorClass, Generation, CONNECT_TIMEOUT_MS};
 use tokio_util::sync::CancellationToken;
 
@@ -59,6 +59,27 @@ const RING_FULL_POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// How often [`spawn_connect_watchdog`] wakes to check whether the deadline has passed or the
 /// attempt has been cancelled/confirmed.
 const CONNECT_WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Backoff before each in-session reconnect once a stream has delivered audio. The decoded
+/// buffer keeps playing through these, so a brief drop is never heard. When they are spent
+/// the session fails and the controller's own (buffer-discarding) retry takes over.
+const RECONNECT_DELAYS: [Duration; 6] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1_000),
+    Duration::from_millis(2_000),
+    Duration::from_millis(4_000),
+    Duration::from_millis(4_000),
+];
+/// A connection that carried audio at least this long earns back the full reconnect budget,
+/// so a stream that drops once an hour never runs out, but one that dies every few seconds
+/// still gives up.
+const RECONNECT_BUDGET_RESET: Duration = Duration::from_secs(30);
+/// How much the startup threshold grows after each underrun within a session.
+const ADAPTIVE_START_STEP_MS: u64 = 1_000;
+/// Upper bound for the grown startup threshold, so resuming never takes unreasonably long.
+const MAX_ADAPTIVE_START_MS: u64 = 6_000;
+/// Minimum interval between "dropped undecodable frames" warnings.
+const SKIPPED_FRAME_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Decoded audio buffering, fixed for the lifetime of an output session.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -70,10 +91,14 @@ pub struct BufferSettings {
 }
 
 impl Default for BufferSettings {
+    /// Radio has no need for low latency, so hold a deep reserve (10 s) while still starting
+    /// quickly (2 s). Drift correction then grows the cushion towards half the capacity
+    /// while playing, and each underrun raises the start threshold for the rest of the
+    /// session. Keep in sync with `src/lib/audioBuffer.ts`.
     fn default() -> Self {
         Self {
-            capacity_ms: 5000,
-            start_ms: 1000,
+            capacity_ms: 10_000,
+            start_ms: 2_000,
             rebuffer_ms: 150,
         }
     }
@@ -276,6 +301,7 @@ pub fn start_session(
         format.frames_for_millis(settings.buffering.rebuffer_ms),
         Arc::clone(&buffer_state),
     );
+    let start_frames = consumer.start_frames_handle();
     let (mut control_tx, control_rx) = control_channel(8);
     control_tx
         .try_send(build_control_update(format, &settings)?)
@@ -319,6 +345,7 @@ pub fn start_session(
                 &decode_stopped,
                 &decode_connect_decided,
                 &decode_buffer_state,
+                &start_frames,
                 control_tx,
             );
         })
@@ -443,36 +470,129 @@ fn spawn_connect_watchdog(
     });
 }
 
+/// How one connection's worth of [`pump_connection`] ended, short of an error.
+enum ConnectionEnd {
+    /// The server closed the body (or a live playlist stopped yielding work).
+    Closed,
+    /// The source declared a genuine end (`#EXT-X-ENDLIST`); reconnecting would replay it.
+    EndOfStream,
+    /// The decode thread is gone, i.e. the session is stopping.
+    DecoderGone,
+}
+
 /// Drives the source, forwarding demuxed events to the decode thread.
+///
+/// Until the first audio arrives this fails fast, exactly as before, so the controller can
+/// try the other URL extension. Once audio has flowed, a dropped connection is reopened
+/// *inside the session* (see [`RECONNECT_DELAYS`]): the output, ring and decoder keep
+/// running and play out what is already buffered while the source reconnects, instead of
+/// the whole session being torn down and that buffer thrown away.
 async fn pump_source(
     url: &str,
     network: &NetworkService,
     cancel: &CancellationToken,
     tx: &tokio::sync::mpsc::Sender<DecodeInput>,
 ) -> Result<(), SourceError> {
+    let mut delivered_audio = false;
+    let mut failures = 0usize;
+    loop {
+        let started = tokio::time::Instant::now();
+        let mut connection_audio = false;
+        let outcome = pump_connection(
+            url,
+            network,
+            cancel,
+            tx,
+            delivered_audio,
+            &mut connection_audio,
+        )
+        .await;
+        delivered_audio |= connection_audio;
+        let error = match outcome {
+            Ok(ConnectionEnd::DecoderGone | ConnectionEnd::EndOfStream) => return Ok(()),
+            Ok(ConnectionEnd::Closed) => None,
+            Err(SourceError::Cancelled) => return Err(SourceError::Cancelled),
+            Err(error) => Some(error),
+        };
+        if !delivered_audio || matches!(error, Some(SourceError::Unsupported(_))) {
+            return error.map_or(Ok(()), Err);
+        }
+        if connection_audio && started.elapsed() >= RECONNECT_BUDGET_RESET {
+            failures = 0;
+        }
+        let Some(delay) = RECONNECT_DELAYS.get(failures) else {
+            log::warn!("stream reconnects exhausted; restarting playback");
+            return error.map_or(Ok(()), Err);
+        };
+        failures += 1;
+        // Every `SourceError` message is already redacted.
+        let reason = error.map_or_else(
+            || "the server closed the stream".to_string(),
+            |e| e.to_string(),
+        );
+        log::warn!(
+            "stream connection lost ({reason}); reconnecting in {} ms (attempt {failures} of {})",
+            delay.as_millis(),
+            RECONNECT_DELAYS.len()
+        );
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(SourceError::Cancelled),
+            () = tokio::time::sleep(*delay) => {}
+        }
+    }
+}
+
+/// Opens `url` once and forwards its events until it ends. `reconnect` marks a reopened
+/// connection, which starts with a discontinuity so the decoder never splices the two.
+async fn pump_connection(
+    url: &str,
+    network: &NetworkService,
+    cancel: &CancellationToken,
+    tx: &tokio::sync::mpsc::Sender<DecodeInput>,
+    reconnect: bool,
+    delivered_audio: &mut bool,
+) -> Result<ConnectionEnd, SourceError> {
     let mut src = source::open(url, network, cancel).await?;
+    if reconnect && !forward(tx, cancel, SourceEvent::Discontinuity).await? {
+        return Ok(ConnectionEnd::DecoderGone);
+    }
+    let mut ended = false;
     loop {
         if cancel.is_cancelled() {
             return Err(SourceError::Cancelled);
         }
         match src.next_event().await? {
             Some(event) => {
-                // A full queue means the decoder is behind; waiting here is correct
-                // backpressure, but it must stay cancellable - a blocking send would not
-                // notice a stop/station-switch while the decode thread is itself stuck
-                // (e.g. an output failure it hasn't yet reported; see `decode_loop`).
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(SourceError::Cancelled),
-                    result = tx.send(DecodeInput::Event(event)) => {
-                        if result.is_err() {
-                            return Ok(()); // The decode thread is gone, i.e. stop.
-                        }
-                    }
+                match event {
+                    SourceEvent::Access(_) => *delivered_audio = true,
+                    SourceEvent::EndOfStream => ended = true,
+                    _ => {}
+                }
+                if !forward(tx, cancel, event).await? {
+                    return Ok(ConnectionEnd::DecoderGone);
                 }
             }
-            None => return Ok(()),
+            None if ended => return Ok(ConnectionEnd::EndOfStream),
+            None => return Ok(ConnectionEnd::Closed),
         }
+    }
+}
+
+/// Sends one event to the decode thread. `Ok(false)` means the decode thread is gone.
+async fn forward(
+    tx: &tokio::sync::mpsc::Sender<DecodeInput>,
+    cancel: &CancellationToken,
+    event: SourceEvent,
+) -> Result<bool, SourceError> {
+    // A full queue means the decoder is behind; waiting here is correct backpressure, but
+    // it must stay cancellable - a blocking send would not notice a stop/station-switch
+    // while the decode thread is itself stuck (e.g. an output failure it hasn't yet
+    // reported; see `decode_loop`).
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(SourceError::Cancelled),
+        result = tx.send(DecodeInput::Event(event)) => Ok(result.is_ok()),
     }
 }
 
@@ -524,11 +644,13 @@ fn decode_loop(
     stopped: &Arc<AtomicBool>,
     connect_decided: &Arc<AtomicBool>,
     buffer_state: &Arc<BufferStateFlag>,
+    start_frames: &Arc<AtomicUsize>,
     mut control_tx: ControlProducer<ControlUpdate>,
 ) {
     let mut pipeline = Pipeline::new();
-    let mut conversion = ConversionStage::new(format);
-    let _ = settings;
+    let mut conversion = ConversionStage::with_rate_adjust(format);
+    let mut cushion = Cushion::new(format, &settings.buffering);
+    let mut skip_log = SkipLog::default();
     let mut has_played = false;
     let mut observed_buffer_state = BufferState::Buffering;
     let mut pending_control: Option<ControlUpdate> = None;
@@ -545,14 +667,16 @@ fn decode_loop(
             return;
         }
 
-        observe_buffer_state(
+        if observe_buffer_state(
             sink,
             connect_decided,
             generation,
             buffer_state,
             &mut observed_buffer_state,
             &mut has_played,
-        );
+        ) {
+            cushion.on_underrun(start_frames);
+        }
 
         // Prepare expensive EQ coefficients here and send only the ready-to-copy value to
         // the callback. Check this even when the network is idle so mute/volume stay prompt.
@@ -619,16 +743,23 @@ fn decode_loop(
             }
         };
 
-        let block = match pipeline.accept(event) {
+        let accepted = pipeline.accept(event);
+        skip_log.report(pipeline.skipped_frames());
+        let block = match accepted {
             Ok(Some(block)) => block,
             Ok(None) => continue,
             Err(error) => {
+                let class = if error.is_retryable() {
+                    ErrorClass::Transient
+                } else {
+                    ErrorClass::Permanent
+                };
                 maybe_emit_failed(
                     sink,
                     connect_decided,
                     generation,
                     has_played,
-                    ErrorClass::Permanent,
+                    class,
                     error.to_string(),
                 );
                 return;
@@ -690,14 +821,21 @@ fn decode_loop(
             offset += written * format.channels as usize;
         }
 
-        observe_buffer_state(
+        if observe_buffer_state(
             sink,
             connect_decided,
             generation,
             buffer_state,
             &mut observed_buffer_state,
             &mut has_played,
-        );
+        ) {
+            cushion.on_underrun(start_frames);
+        }
+        if let Some(rate) = cushion.drift.observe(producer.occupied_frames()) {
+            if let Err(e) = conversion.set_rate_adjust(rate) {
+                log::debug!("could not adjust playback rate: {e}");
+            }
+        }
 
         let (_played, underrun, _started, failed) = stats.snapshot();
         if failed {
@@ -746,6 +884,8 @@ fn build_control_update(
     })
 }
 
+/// Reports buffer-state transitions. Returns `true` when playback has just run dry after
+/// having played (an underrun), so the caller can deepen the cushion.
 fn observe_buffer_state(
     sink: &Arc<dyn EventSink>,
     connect_decided: &AtomicBool,
@@ -753,10 +893,10 @@ fn observe_buffer_state(
     state: &BufferStateFlag,
     observed: &mut BufferState,
     has_played: &mut bool,
-) {
+) -> bool {
     let current = state.get();
     if current == *observed {
-        return;
+        return false;
     }
     *observed = current;
     match current {
@@ -767,12 +907,115 @@ fn observe_buffer_state(
                 *has_played = true;
                 maybe_emit_playing(sink, connect_decided, generation);
             }
+            false
         }
-        BufferState::Buffering if *has_played => sink.emit(EngineEvent::Buffering {
-            generation,
-            reason: BufferingReason::Underrun,
-        }),
-        BufferState::Buffering => {}
+        BufferState::Buffering if *has_played => {
+            sink.emit(EngineEvent::Buffering {
+                generation,
+                reason: BufferingReason::Underrun,
+            });
+            true
+        }
+        BufferState::Buffering => false,
+    }
+}
+
+/// The session's buffering policy beyond the fixed start/rebuffer gate: how deep a cushion
+/// drift correction aims for, and how far the start threshold may grow after underruns.
+struct Cushion {
+    format: OutputFormat,
+    capacity_frames: usize,
+    high_frames: usize,
+    start_frames: usize,
+    max_start_frames: usize,
+    step_frames: usize,
+    drift: DriftController,
+}
+
+impl Cushion {
+    fn new(format: OutputFormat, buffering: &BufferSettings) -> Self {
+        let capacity_frames = format.frames_for_millis(buffering.capacity_ms);
+        // Speed up only within the top tenth of the ring (at most the top second).
+        let high_frames =
+            capacity_frames - (capacity_frames / 10).min(format.frames_for_millis(1_000));
+        let start_frames = format.frames_for_millis(buffering.start_ms);
+        let grown_limit = buffering
+            .capacity_ms
+            .saturating_sub(1_000)
+            .min(MAX_ADAPTIVE_START_MS);
+        let max_start_frames = start_frames.max(format.frames_for_millis(grown_limit));
+        let target = Self::target_for(format, capacity_frames, high_frames, start_frames);
+        Self {
+            format,
+            capacity_frames,
+            high_frames,
+            start_frames,
+            max_start_frames,
+            step_frames: format.frames_for_millis(ADAPTIVE_START_STEP_MS),
+            drift: DriftController::new(target, high_frames, capacity_frames),
+        }
+    }
+
+    /// Half the ring, but always comfortably above the start threshold and below the
+    /// speed-up band.
+    fn target_for(
+        format: OutputFormat,
+        capacity_frames: usize,
+        high_frames: usize,
+        start_frames: usize,
+    ) -> usize {
+        let wanted = (capacity_frames / 2).max(start_frames + format.frames_for_millis(500));
+        wanted.min(high_frames.saturating_sub(capacity_frames / 20))
+    }
+
+    /// Playback ran dry: require a deeper cushion before resuming, for the rest of this
+    /// session, and aim drift correction above it.
+    fn on_underrun(&mut self, shared_start: &AtomicUsize) {
+        let raised = (self.start_frames + self.step_frames).min(self.max_start_frames);
+        let millis =
+            |frames: usize| frames as u64 * 1000 / u64::from(self.format.sample_rate.max(1));
+        if raised > self.start_frames {
+            self.start_frames = raised;
+            shared_start.store(raised, Ordering::Relaxed);
+            self.drift.set_target_frames(Self::target_for(
+                self.format,
+                self.capacity_frames,
+                self.high_frames,
+                raised,
+            ));
+        }
+        log::warn!(
+            "audio buffer ran dry; resuming once {} ms is buffered (drift target {} ms)",
+            millis(self.start_frames),
+            millis(self.drift.target_frames())
+        );
+    }
+}
+
+/// Rate-limited reporting of access units the pipeline dropped as undecodable.
+#[derive(Default)]
+struct SkipLog {
+    reported: u64,
+    last: Option<std::time::Instant>,
+}
+
+impl SkipLog {
+    fn report(&mut self, skipped: u64) {
+        if skipped <= self.reported {
+            return;
+        }
+        if self
+            .last
+            .is_some_and(|last| last.elapsed() < SKIPPED_FRAME_LOG_INTERVAL)
+        {
+            return;
+        }
+        log::warn!(
+            "dropped {} undecodable audio frame(s) ({skipped} this session)",
+            skipped - self.reported
+        );
+        self.reported = skipped;
+        self.last = Some(std::time::Instant::now());
     }
 }
 
@@ -929,6 +1172,83 @@ mod tests {
             }
         });
         format!("http://{addr}/live.ts")
+    }
+
+    /// Serves the fixture once per connection and then closes it, like a provider dropping
+    /// the stream. Counts connections so tests can see reconnects.
+    fn spawn_dropping_ts_server(
+        body: Option<Vec<u8>>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&connections);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let body = body.clone().unwrap_or_default();
+                std::thread::spawn(move || {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                });
+            }
+        });
+        (format!("http://{addr}/live.ts"), connections)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_stream_reconnects_in_place_once_audio_has_flowed() {
+        let (url, connections) = spawn_dropping_ts_server(Some(fixture_bytes()));
+        let network = NetworkService::new().unwrap();
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(100_000);
+        let pump_cancel = cancel.clone();
+        let pump =
+            tokio::spawn(async move { pump_source(&url, &network, &pump_cancel, &tx).await });
+
+        let mut audio_after_reconnect = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !audio_after_reconnect {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(DecodeInput::Event(SourceEvent::Access(_)))) => {
+                    audio_after_reconnect = connections.load(Ordering::SeqCst) >= 2;
+                }
+                Ok(Some(DecodeInput::Event(_))) => {}
+                Ok(Some(DecodeInput::Finished(outcome))) => {
+                    panic!("the session must not end on a dropped connection: {outcome:?}")
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        assert!(
+            audio_after_reconnect,
+            "audio should resume over a fresh connection without ending the session"
+        );
+        cancel.cancel();
+        let _ = pump.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_that_never_delivers_audio_still_fails_fast() {
+        // Before any audio the controller must hear about the failure promptly, so it can
+        // try the other URL extension - no in-place reconnect loop.
+        let (url, connections) = spawn_dropping_ts_server(None);
+        let network = NetworkService::new().unwrap();
+        let cancel = CancellationToken::new();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            pump_source(&url, &network, &cancel, &tx),
+        )
+        .await
+        .expect("must not loop reconnecting");
+        assert!(outcome.is_err());
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
     }
 
     fn silent_device() -> Option<DeviceRequest> {
@@ -1280,6 +1600,7 @@ mod tests {
             let stopped = Arc::new(AtomicBool::new(false));
             let connect_decided = Arc::new(AtomicBool::new(false));
             let buffer_state = Arc::new(BufferStateFlag::default());
+            let start_frames = Arc::new(AtomicUsize::new(0));
             let (control_tx, _control_rx) = control_channel(2);
             decode_loop(
                 Generation::default(),
@@ -1293,6 +1614,7 @@ mod tests {
                 &stopped,
                 &connect_decided,
                 &buffer_state,
+                &start_frames,
                 control_tx,
             );
         })

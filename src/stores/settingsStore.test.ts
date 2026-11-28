@@ -198,10 +198,14 @@ describe('audio buffering settings', () => {
     expect(useSettingsStore.getState().settings.audioBuffer).toEqual(DEFAULT_SETTINGS.audioBuffer);
   });
 
-  it('upgrades the previous buffer defaults on existing installs', async () => {
-    mockStore.data.settings = { audioBuffer: { capacityMs: 2000, startMs: 500, rebufferMs: 150 } };
+  it.each([
+    { capacityMs: 2000, startMs: 500, rebufferMs: 150 },
+    { capacityMs: 5000, startMs: 1000, rebufferMs: 150 },
+  ])('upgrades the previous buffer defaults $capacityMs/$startMs on existing installs', async (previous) => {
+    mockStore.data.settings = { audioBuffer: previous };
     await useSettingsStore.getState().load();
     expect(useSettingsStore.getState().settings.audioBuffer).toEqual(DEFAULT_SETTINGS.audioBuffer);
+    expect(DEFAULT_SETTINGS.audioBuffer).toEqual({ capacityMs: 10000, startMs: 2000, rebufferMs: 150 });
   });
 
   it('sends, persists, and reloads custom buffering', async () => {

@@ -165,6 +165,10 @@ pub struct Controller {
     playing_since_ms: Option<u64>,
     /// When the current connect phase began, for the wall-clock budget.
     connect_started_ms: Option<u64>,
+    /// The URL extension of the attempt that actually produced audio for this station.
+    /// Once known, reconnects stick to it instead of alternating: which extension works is
+    /// only uncertain until one has.
+    proven_extension: Option<&'static str>,
 }
 
 impl Default for Controller {
@@ -189,6 +193,7 @@ impl Controller {
             error: None,
             playing_since_ms: None,
             connect_started_ms: None,
+            proven_extension: None,
         }
     }
 
@@ -215,6 +220,7 @@ impl Controller {
         self.error = None;
         self.playing_since_ms = None;
         self.connect_started_ms = Some(now_ms);
+        self.proven_extension = None;
         self.bump();
         self.generation
     }
@@ -232,6 +238,7 @@ impl Controller {
         self.error = None;
         self.playing_since_ms = None;
         self.connect_started_ms = None;
+        self.proven_extension = None;
         self.bump();
         self.generation
     }
@@ -270,6 +277,14 @@ impl Controller {
         }
     }
 
+    /// The extension the next attempt should use: the one already proven to play for this
+    /// station, otherwise the alternating sequence.
+    #[must_use]
+    pub fn next_extension(&self) -> &'static str {
+        self.proven_extension
+            .unwrap_or_else(|| Self::extension_for_attempt(self.attempt))
+    }
+
     /// Report that the transport connected but audio is not flowing yet.
     pub fn on_buffering(&mut self, generation: Generation, reason: BufferingReason) -> bool {
         if !self.accepts(generation) {
@@ -293,6 +308,9 @@ impl Controller {
         if self.playing_since_ms.is_none() {
             self.playing_since_ms = Some(now_ms);
         }
+        // The attempt now playing used the extension for the current attempt number.
+        self.proven_extension
+            .get_or_insert(Self::extension_for_attempt(self.attempt));
         self.state = PlaybackState::Playing;
         self.buffering_reason = None;
         self.error = None;
@@ -358,7 +376,7 @@ impl Controller {
         Some(Next::Retry {
             attempt: self.attempt,
             delay_ms: retry_delay_ms(self.attempt),
-            extension: Self::extension_for_attempt(self.attempt),
+            extension: self.next_extension(),
         })
     }
 

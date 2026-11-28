@@ -19,6 +19,10 @@ pub struct AudioTrackDecoder {
     track_id: u32,
     timescale: u32,
     decoder: Box<dyn AudioDecoder>,
+    /// One codec frame's duration in timescale ticks, used when a sample omits its own.
+    nominal_duration: u32,
+    /// Where the next sample should start, used when a sample omits its timestamp.
+    next_pts: Option<i64>,
 }
 
 impl AudioTrackDecoder {
@@ -39,6 +43,17 @@ impl AudioTrackDecoder {
             return Err("audio track has zero timescale".into());
         }
         let mut params = AudioCodecParameters::new();
+        let (frames_per_packet, rate) = match &spec.config {
+            CodecConfig::Aac { sample_rate, .. } => (1024u64, *sample_rate),
+            CodecConfig::MpegAudio { sample_rate, .. } => (1152u64, *sample_rate),
+            _ => (0, 0),
+        };
+        let nominal_duration = if rate > 0 {
+            u32::try_from(frames_per_packet * u64::from(spec.timescale) / u64::from(rate))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         match &spec.config {
             CodecConfig::Aac {
                 esds, sample_rate, ..
@@ -70,6 +85,8 @@ impl AudioTrackDecoder {
             track_id: spec.track_id,
             timescale: spec.timescale,
             decoder,
+            nominal_duration,
+            next_pts: None,
         })
     }
 
@@ -79,13 +96,21 @@ impl AudioTrackDecoder {
 
     pub fn reset(&mut self) {
         self.decoder.reset();
+        self.next_pts = None;
     }
 
     pub fn decode(&mut self, sample: &Sample) -> Result<PcmBlock, String> {
+        // A sample missing its timing is reconstructed from the previous one rather than
+        // rejected: the decoder only uses these for bookkeeping, not to pace playback.
+        let duration = sample
+            .duration
+            .or((self.nominal_duration > 0).then_some(self.nominal_duration))
+            .ok_or("audio sample is missing duration")?;
         let pts = sample
             .pts
+            .or(self.next_pts)
             .ok_or("audio sample is missing presentation time")?;
-        let duration = sample.duration.ok_or("audio sample is missing duration")?;
+        self.next_pts = Some(pts.saturating_add(i64::from(duration)));
         let packet = PacketRef::new(self.track_id, pts.into(), duration.into(), &sample.data);
         let audio = self
             .decoder

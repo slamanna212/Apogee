@@ -280,3 +280,82 @@ fn samples_arriving_before_a_track_configuration_are_a_clear_error() {
         "audio before a track declaration must be a clear error, not a panic or silence"
     );
 }
+
+/// Splits the AAC fixture into its events so tests can splice damaged frames between them.
+fn aac_events() -> Vec<SourceEvent> {
+    let mut ingest = TsIngest::new();
+    for name in ["aac-0.ts", "aac-1.ts"] {
+        ingest.feed(&fixture(name));
+    }
+    ingest.finish();
+    std::iter::from_fn(|| ingest.poll()).collect()
+}
+
+fn corrupt(event: &SourceEvent) -> Option<SourceEvent> {
+    match event {
+        SourceEvent::Access(sample) => {
+            let mut damaged = sample.clone();
+            damaged.data = sample.data.slice(..3);
+            Some(SourceEvent::Access(damaged))
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn a_corrupt_frame_mid_stream_is_skipped_and_playback_continues() {
+    let events = aac_events();
+    let template = events.iter().find_map(corrupt).expect("fixture has audio");
+    let mut pipeline = Pipeline::new();
+    let mut decoded_after_damage = 0;
+    let mut damaged = false;
+    for (index, event) in events.into_iter().enumerate() {
+        if index == 20 {
+            let SourceEvent::Access(sample) = &template else {
+                unreachable!()
+            };
+            let bad = SourceEvent::Access(sample.clone());
+            assert!(
+                pipeline
+                    .accept(bad)
+                    .expect("a damaged frame must not end the session")
+                    .is_none()
+            );
+            damaged = true;
+        }
+        if pipeline.accept(event).unwrap().is_some() && damaged {
+            decoded_after_damage += 1;
+        }
+    }
+    assert_eq!(pipeline.skipped_frames(), 1);
+    assert!(
+        decoded_after_damage > 10,
+        "decoding must resume after the damaged frame"
+    );
+}
+
+#[test]
+fn a_long_run_of_corrupt_frames_after_playing_is_a_retryable_failure() {
+    use apogee_playback_core::pipeline::{MAX_CONSECUTIVE_DECODE_ERRORS, PipelineError};
+
+    let events = aac_events();
+    let template = events.iter().find_map(corrupt).unwrap();
+    let mut pipeline = Pipeline::new();
+    // Configure and decode a little real audio first.
+    for event in events.into_iter().take(10) {
+        pipeline.accept(event).unwrap();
+    }
+    let SourceEvent::Access(sample) = template else {
+        unreachable!()
+    };
+    let mut outcome = Ok(None);
+    for _ in 0..MAX_CONSECUTIVE_DECODE_ERRORS {
+        outcome = pipeline.accept(SourceEvent::Access(sample.clone()));
+        if outcome.is_err() {
+            break;
+        }
+    }
+    let error = outcome.expect_err("an endless run of damage must eventually fail");
+    assert!(matches!(error, PipelineError::DecodeStalled(_)));
+    assert!(error.is_retryable());
+}
