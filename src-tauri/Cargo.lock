@@ -9,6 +9,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aes"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+dependencies = [
+ "cipher",
+ "cpubits",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -130,8 +141,8 @@ dependencies = [
 name = "apogee-playback-core"
 version = "0.1.0"
 dependencies = [
- "broadcast-common",
- "container-probe",
+ "broadcast-common 9.4.0",
+ "container-probe 0.1.1",
  "hls-runtime",
  "rtrb",
  "rubato",
@@ -139,7 +150,7 @@ dependencies = [
  "serde",
  "serde_json",
  "symphonia",
- "transmux",
+ "transmux 0.24.1",
 ]
 
 [[package]]
@@ -429,6 +440,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block-padding"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "710f1dd022ef4e93f8a438b4ba958de7f64308434fa6a87104481645cc30068b"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "block2"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -461,12 +481,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "broadcast-common"
+version = "14.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31202a938d0d1a4980db26635ed37be7b452c62453069974bc03f27d048d36e2"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "broadcast-hls"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f877d1a97df67c36b18d58e688ac2c1fe0141610dcfb80b15e2e8d077fb60da"
 dependencies = [
- "broadcast-common",
+ "broadcast-common 9.4.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "broadcast-hls"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7dd01c0bbba0f304b14aa3e8f9c226e389c8f37057b03ab6e0622c2e725c5f94"
+dependencies = [
+ "broadcast-common 14.0.0",
+ "jiff 1.0.1",
  "thiserror 2.0.21",
 ]
 
@@ -596,6 +639,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cbc"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -603,6 +655,16 @@ checksum = "02f0e023adb368345ce0ca6cdfc0f24a06554468d0e8503e14a0841de79bfa69"
 dependencies = [
  "find-msvc-tools",
  "shlex",
+]
+
+[[package]]
+name = "cc-data"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2f232198cddb2fd25e772728d06b85c0f8fa0bec200d6e2abec3c2b6b7e7048"
+dependencies = [
+ "broadcast-common 14.0.0",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -665,6 +727,17 @@ dependencies = [
  "num-traits",
  "serde",
  "windows-link",
+]
+
+[[package]]
+name = "cipher"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
+dependencies = [
+ "block-buffer 0.12.1",
+ "crypto-common 0.2.2",
+ "inout",
 ]
 
 [[package]]
@@ -737,7 +810,16 @@ version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c65eee8e5d6d20324f74d9588aa510be901e5be77a21b44b71758a75fecc743"
 dependencies = [
- "broadcast-common",
+ "broadcast-common 9.4.0",
+]
+
+[[package]]
+name = "container-probe"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2439311d3f1de3571a09c11fd850d0ad786099f810965b3c614433332e312bb"
+dependencies = [
+ "broadcast-common 14.0.0",
 ]
 
 [[package]]
@@ -891,6 +973,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -994,6 +1082,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea691ed9f36489d087419b8b2ba3ef27d89621380b4178c73e2445a379e4e0f4"
 dependencies = [
  "link-section",
+]
+
+[[package]]
+name = "ctr"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
+dependencies = [
+ "cipher",
 ]
 
 [[package]]
@@ -1282,6 +1379,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
+name = "dvb-si"
+version = "16.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e2f49212ceb3a272b4033fef0220936402a14e3de7703b9029c80050fb7b3c7"
+dependencies = [
+ "broadcast-common 14.0.0",
+ "mpeg-ts 0.10.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1379,7 +1487,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1986,14 +2094,19 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hls-runtime"
-version = "0.6.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcea59dd6f5a4cc27efb955b95ec56be3c240c6b214660081f4250427a55c656"
+checksum = "ce560763f7041d400661ef2dbdee0e0fba5d13f5c732b395bb5fbe81b708ac36"
 dependencies = [
- "broadcast-common",
- "broadcast-hls",
+ "broadcast-common 14.0.0",
+ "broadcast-hls 0.9.0",
+ "container-probe 0.6.0",
+ "jiff 1.0.1",
+ "mpeg-ts 0.10.0",
  "thiserror 2.0.21",
- "transmux",
+ "timed-metadata",
+ "transmux 0.33.0",
+ "url",
 ]
 
 [[package]]
@@ -2302,6 +2415,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4200d433cbd5178df7797c9c2e75b348b728e39631cf14520d1e2fc424201f4"
 dependencies = [
  "cfb",
+]
+
+[[package]]
+name = "inout"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+dependencies = [
+ "block-padding",
+ "hybrid-array",
 ]
 
 [[package]]
@@ -2849,7 +2972,17 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "002fcab7399be83c8d67b089c21d0b75ad5837a71f4656ea8fbeeff7b521545b"
 dependencies = [
- "broadcast-common",
+ "broadcast-common 9.4.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mp4-emsg"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "127f6ab8276ed9fa2cd39c5e92601d6939c8d501c1c647fd20ad938314f0c592"
+dependencies = [
+ "broadcast-common 14.0.0",
  "thiserror 2.0.21",
 ]
 
@@ -2859,7 +2992,17 @@ version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7b0a14b2fccfe1185e9ac1445c6cc4b03817dc86cb0b5aae77e749f2b85a3f9"
 dependencies = [
- "broadcast-common",
+ "broadcast-common 9.4.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mpeg-pes"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6940c976dd357075b4f7f5bc94d95c1c0ee725ea8363e8478dce35d6bcb5ef8f"
+dependencies = [
+ "broadcast-common 14.0.0",
  "thiserror 2.0.21",
 ]
 
@@ -2869,8 +3012,19 @@ version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "512cb7deb70d98f550ffa3e79cf21e1b9d5a5246ecc5cbaedf496f604230789b"
 dependencies = [
- "broadcast-common",
- "mpeg-pes",
+ "broadcast-common 9.4.0",
+ "mpeg-pes 0.4.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mpeg-ps"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d807a478ac00bb24eb0edef5182637260e93d6c5763f433add560dbe2a45a88"
+dependencies = [
+ "broadcast-common 14.0.0",
+ "mpeg-pes 0.10.0",
  "thiserror 2.0.21",
 ]
 
@@ -2880,7 +3034,18 @@ version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "111a8b4b152d0140d2dbc7a7f21367b27cc862853220c17476874a4c4da0dbf0"
 dependencies = [
- "broadcast-common",
+ "broadcast-common 9.4.0",
+ "bytes",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mpeg-ts"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9163043e40f164bf85cdfb4badee36f13de8b092b2609a39d370e51d9151f7df"
+dependencies = [
+ "broadcast-common 14.0.0",
  "bytes",
  "thiserror 2.0.21",
 ]
@@ -3801,7 +3966,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4069,7 +4234,18 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d15f8ed86bb42723fc757106758ac613e05fb3271853ae47c67c3c29bb0f347a"
 dependencies = [
- "broadcast-common",
+ "broadcast-common 9.4.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rtmp-runtime"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dcc6d12b8aa89b49ea42d4ae2acec1099ca60541c4d387bb2bee1bf72c8ee9a7"
+dependencies = [
+ "broadcast-common 14.0.0",
+ "subtle",
  "thiserror 2.0.21",
 ]
 
@@ -4079,7 +4255,17 @@ version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e90bb0dff7dd49086be03f6c6b90b87c6a8a0457e66b4470a4853e0b2fb7d8a"
 dependencies = [
- "broadcast-common",
+ "broadcast-common 9.4.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rtp-packet"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65bab042f45058e8b0fcb83bd6861b4db7ed89479d71f57d647d2050d7f46c05"
+dependencies = [
+ "broadcast-common 14.0.0",
  "thiserror 2.0.21",
 ]
 
@@ -4144,7 +4330,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4201,7 +4387,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4307,6 +4493,17 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "scte35-splice"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5209f84b2463bf9e545773c7d4847ee7deace10c65d929eee7f57deb9c3f141"
+dependencies = [
+ "broadcast-common 14.0.0",
+ "mpeg-ts 0.10.0",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "security-framework"
@@ -5435,10 +5632,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5520,6 +5717,20 @@ checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
 dependencies = [
  "num-conv",
  "time-core",
+]
+
+[[package]]
+name = "timed-metadata"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9450294377469da2bd400a57c63ad4f94411675f5bc722c340367609e5cf4aac"
+dependencies = [
+ "broadcast-common 14.0.0",
+ "broadcast-hls 0.9.0",
+ "jiff 1.0.1",
+ "mp4-emsg 0.9.0",
+ "scte35-splice",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5767,16 +5978,42 @@ version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b69a01ac3a5e8c20a9b79215a6201f9fee6e44c1908541e5a838f5d5721ab5d6"
 dependencies = [
- "broadcast-common",
- "broadcast-hls",
+ "broadcast-common 9.4.0",
+ "broadcast-hls 0.2.1",
  "bytes",
- "mp4-emsg",
- "mpeg-pes",
- "mpeg-ps",
- "mpeg-ts",
+ "mp4-emsg 0.4.1",
+ "mpeg-pes 0.4.0",
+ "mpeg-ps 0.4.0",
+ "mpeg-ts 0.4.0",
  "rtcp-packet",
- "rtp-packet",
+ "rtp-packet 0.4.0",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "transmux"
+version = "0.33.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a45f82b198d4928202e19f94c00cef2a388da9d959e15fd55975925fe1687d6"
+dependencies = [
+ "aes",
+ "broadcast-common 14.0.0",
+ "broadcast-hls 0.9.0",
+ "bytes",
+ "cbc",
+ "cc-data",
+ "ctr",
+ "dvb-si",
+ "memchr",
+ "mp4-emsg 0.9.0",
+ "mpeg-pes 0.10.0",
+ "mpeg-ps 0.10.0",
+ "mpeg-ts 0.10.0",
+ "rtmp-runtime",
+ "rtp-packet 0.9.0",
+ "subtle",
+ "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -6245,7 +6482,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

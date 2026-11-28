@@ -48,7 +48,7 @@ apogee-playback-core = { path = "playback-core" }
 # Promoted from Windows-only to every desktop target (plan section 5). Links ALSA
 # dynamically on Linux, so end users need only the runtime library, not the headers.
 cpal = "=0.18.2"
-hls-runtime = { version = "=0.6.0", default-features = false }
+hls-runtime = { version = "=0.16.0", default-features = false }
 tokio-util = { version = "=0.7.20", default-features = false }
 bytes = "=1.12.2"
 
