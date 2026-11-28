@@ -406,9 +406,10 @@ fn reconnects_after_playback_reuse_the_extension_that_worked() {
     };
     assert_eq!(extension, ".m3u8");
     c.on_audible(generation, 20);
+    assert_eq!(c.proven_extension(), Some(".m3u8"));
 
-    // Lost much later: every reconnect keeps using .m3u8 rather than alternating.
-    for (i, now) in [60_000u64, 61_000, 62_000].into_iter().enumerate() {
+    // Each loss that is followed by audio again keeps reusing .m3u8.
+    for (i, now) in [60_000u64, 70_000, 80_000].into_iter().enumerate() {
         let Some(Next::Retry { extension, .. }) =
             c.on_error(generation, ErrorClass::Transient, "lost", now)
         else {
@@ -418,9 +419,55 @@ fn reconnects_after_playback_reuse_the_extension_that_worked() {
             extension, ".m3u8",
             "retry {i} must reuse the proven extension"
         );
+        c.on_audible(generation, now + 1);
     }
 
     // A new play forgets it.
     c.play("s", 100_000);
     assert_eq!(c.next_extension(), ".ts");
+}
+
+#[test]
+fn a_proven_extension_that_keeps_failing_is_unpinned() {
+    let mut c = Controller::new();
+    let generation = c.play("s", 0);
+    c.on_error(generation, ErrorClass::Transient, "boom", 10);
+    c.on_audible(generation, 20); // .m3u8 proven
+
+    let mut sequence = Vec::new();
+    for now in [60_000u64, 61_000, 62_000, 63_000] {
+        match c.on_error(generation, ErrorClass::Transient, "lost", now) {
+            Some(Next::Retry { extension, .. }) => sequence.push(extension),
+            other => panic!("expected a retry, got {other:?}"),
+        }
+    }
+    // One failure is retried on the proven extension; a second running failure stops
+    // trusting it and alternation resumes.
+    assert_eq!(sequence, [".m3u8", ".ts", ".m3u8", ".ts"]);
+    assert_eq!(c.proven_extension(), None);
+
+    // Whichever extension plays next becomes the new proof.
+    c.on_audible(generation, 64_000);
+    assert_eq!(c.proven_extension(), Some(".ts"));
+}
+
+#[test]
+fn a_preferred_extension_is_used_first_and_still_unpins_on_failure() {
+    let mut c = Controller::new();
+    let generation = c.play("s", 0);
+    c.prefer_extension(".m3u8");
+    assert_eq!(c.next_extension(), ".m3u8");
+    assert_eq!(c.proven_extension(), Some(".m3u8"));
+
+    let retry =
+        |c: &mut Controller, now| match c.on_error(generation, ErrorClass::Transient, "x", now) {
+            Some(Next::Retry { extension, .. }) => extension,
+            other => panic!("expected a retry, got {other:?}"),
+        };
+    assert_eq!(retry(&mut c, 10), ".m3u8");
+    assert_eq!(
+        retry(&mut c, 20),
+        ".ts",
+        "stale knowledge must not pin the session"
+    );
 }

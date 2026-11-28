@@ -73,7 +73,12 @@ pub enum SourceError {
     ///
     /// Kept separate from `Network` so the status code survives: whether retrying can
     /// possibly help depends on it, and the body often carries the actual reason.
-    Status { status: u16, detail: Option<String> },
+    Status {
+        status: u16,
+        detail: Option<String>,
+        /// The server's requested retry delay (`Retry-After`), in milliseconds.
+        retry_after_ms: Option<u64>,
+    },
     /// Bytes were conclusively identified as something this app does not
     /// play (yet), or detection could not resolve them at all.
     Unsupported(String),
@@ -95,7 +100,7 @@ impl std::fmt::Display for SourceError {
             Self::Network(message) => write!(f, "network error: {message}"),
             // Lead with the server's own reason when it gave one: "No streams assigned to
             // channel" tells the user what to fix, where "503" does not.
-            Self::Status { status, detail } => match detail {
+            Self::Status { status, detail, .. } => match detail {
                 Some(detail) => write!(f, "{detail} (HTTP {status})"),
                 None => write!(f, "server returned HTTP {status}"),
             },
@@ -118,9 +123,14 @@ impl From<NetworkError> for SourceError {
     fn from(error: NetworkError) -> Self {
         match error {
             NetworkError::Cancelled => Self::Cancelled,
-            NetworkError::Status { status, detail } => Self::Status {
+            NetworkError::Status {
+                status,
+                detail,
+                retry_after,
+            } => Self::Status {
                 status: status.as_u16(),
                 detail: detail.map(|d| redact_text(&d)),
+                retry_after_ms: retry_after.map(|d| d.as_millis() as u64),
             },
             other => Self::Network(redact_text(&other.to_string())),
         }
@@ -1745,6 +1755,7 @@ mod status_error_tests {
         let error = SourceError::Status {
             status: 503,
             detail: Some("No streams assigned to channel".to_string()),
+            retry_after_ms: None,
         };
         let message = error.to_string();
         assert!(
@@ -1762,6 +1773,7 @@ mod status_error_tests {
         let error = SourceError::Status {
             status: 502,
             detail: None,
+            retry_after_ms: None,
         };
         assert_eq!(error.to_string(), "server returned HTTP 502");
     }
@@ -1771,11 +1783,29 @@ mod status_error_tests {
         let error = SourceError::from(crate::network::NetworkError::Status {
             status: reqwest::StatusCode::FORBIDDEN,
             detail: Some("denied for http://host/live/user/hunter2/1.ts".to_string()),
+            retry_after: None,
         });
         let message = error.to_string();
         assert!(
             !message.contains("hunter2"),
             "leaked a credential: {message}"
         );
+    }
+
+    #[test]
+    fn retry_after_survives_the_conversion() {
+        let error = SourceError::from(crate::network::NetworkError::Status {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            detail: None,
+            retry_after: Some(std::time::Duration::from_secs(7)),
+        });
+        assert!(matches!(
+            error,
+            SourceError::Status {
+                status: 429,
+                retry_after_ms: Some(7_000),
+                ..
+            }
+        ));
     }
 }

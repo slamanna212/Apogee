@@ -80,6 +80,21 @@ const ADAPTIVE_START_STEP_MS: u64 = 1_000;
 const MAX_ADAPTIVE_START_MS: u64 = 6_000;
 /// Minimum interval between "dropped undecodable frames" warnings.
 const SKIPPED_FRAME_LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// How long playback may sit starved - buffering after having played, with no audio
+/// arriving to refill it - before the session is failed so a fresh connection is tried.
+///
+/// The connect watchdog stops at the first audible frame and the network layer only
+/// notices a connection that delivers *no bytes*. Neither sees a connection that stays up
+/// and keeps sending bytes with no usable audio in them: an Xtream panel whose upstream
+/// died (null packets, or a frozen PAT/PMT), or a PMT change that moves audio to a PID the
+/// demuxer is not following. Without this, all of those buffer forever. Long enough that
+/// the in-session reconnect sequence normally finishes first.
+const STARVATION_TIMEOUT: Duration = Duration::from_secs(20);
+/// Length of the fades the output gate applies at every edge between audio and silence
+/// (start, rebuffer, resume, a ring running dry). Short enough to be inaudible as a
+/// fade, long enough to remove the click of a hard step; well inside the default 150 ms
+/// rebuffer reserve that funds the fade-out.
+const TRANSITION_FADE_MS: u64 = 20;
 
 /// Decoded audio buffering, fixed for the lifetime of an output session.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -178,6 +193,8 @@ pub enum EngineEvent {
         generation: Generation,
         class: ErrorClass,
         message: String,
+        /// The server's requested retry delay, when the failure carried one.
+        retry_after_ms: Option<u64>,
     },
 }
 
@@ -300,7 +317,8 @@ pub fn start_session(
         format.frames_for_millis(settings.buffering.start_ms),
         format.frames_for_millis(settings.buffering.rebuffer_ms),
         Arc::clone(&buffer_state),
-    );
+    )
+    .with_fade_frames(format.frames_for_millis(TRANSITION_FADE_MS));
     let start_frames = consumer.start_frames_handle();
     let (mut control_tx, control_rx) = control_channel(8);
     control_tx
@@ -451,6 +469,7 @@ fn spawn_connect_watchdog(
                 if !connect_decided.swap(true, Ordering::SeqCst) {
                     sink.emit(EngineEvent::Failed {
                         generation,
+                        retry_after_ms: None,
                         class: ErrorClass::Transient,
                         message: format!(
                             "no audio reached the output device within {:.1}s of starting this attempt",
@@ -608,12 +627,55 @@ fn maybe_emit_failed(
     class: ErrorClass,
     message: String,
 ) {
+    maybe_emit_failed_after(
+        sink,
+        connect_decided,
+        generation,
+        announced_playing,
+        class,
+        message,
+        None,
+    );
+}
+
+/// [`maybe_emit_failed`], carrying the server's requested retry delay.
+fn maybe_emit_failed_after(
+    sink: &Arc<dyn EventSink>,
+    connect_decided: &AtomicBool,
+    generation: Generation,
+    announced_playing: bool,
+    class: ErrorClass,
+    message: String,
+    retry_after_ms: Option<u64>,
+) {
     if announced_playing || !connect_decided.swap(true, Ordering::SeqCst) {
         sink.emit(EngineEvent::Failed {
             generation,
             class,
             message,
+            retry_after_ms,
         });
+    }
+}
+
+/// Tracks how long playback has been starved after having played. See
+/// [`STARVATION_TIMEOUT`].
+#[derive(Default)]
+struct Starvation {
+    since: Option<std::time::Instant>,
+}
+
+impl Starvation {
+    /// Record the current buffer state. Returns `true` once starvation has lasted
+    /// `timeout`.
+    fn update(&mut self, state: BufferState, has_played: bool, timeout: Duration) -> bool {
+        if state == BufferState::Buffering && has_played {
+            let since = *self.since.get_or_insert_with(std::time::Instant::now);
+            since.elapsed() >= timeout
+        } else {
+            self.since = None;
+            false
+        }
     }
 }
 
@@ -656,6 +718,7 @@ fn decode_loop(
     let mut pending_control: Option<ControlUpdate> = None;
     let mut last_underrun = 0u64;
     let mut last_bitrate: Option<u32> = None;
+    let mut starvation = Starvation::default();
 
     sink.emit(EngineEvent::Buffering {
         generation,
@@ -676,6 +739,20 @@ fn decode_loop(
             &mut has_played,
         ) {
             cushion.on_underrun(start_frames);
+        }
+        if starvation.update(observed_buffer_state, has_played, STARVATION_TIMEOUT) {
+            maybe_emit_failed(
+                sink,
+                connect_decided,
+                generation,
+                has_played,
+                ErrorClass::Transient,
+                format!(
+                    "no audio arrived for {}s while the stream stayed connected",
+                    STARVATION_TIMEOUT.as_secs()
+                ),
+            );
+            return;
         }
 
         // Prepare expensive EQ coefficients here and send only the ready-to-copy value to
@@ -731,13 +808,18 @@ fn decode_loop(
             }
             DecodeInput::Finished(Err(error)) => {
                 let class = classify(&error);
-                maybe_emit_failed(
+                let retry_after_ms = match &error {
+                    SourceError::Status { retry_after_ms, .. } => *retry_after_ms,
+                    _ => None,
+                };
+                maybe_emit_failed_after(
                     sink,
                     connect_decided,
                     generation,
                     has_played,
                     class,
                     error.to_string(),
+                    retry_after_ms,
                 );
                 return;
             }
@@ -1076,17 +1158,25 @@ fn analysis_loop(
     }
 }
 
-/// Whether an error is worth retrying. Authentication and unsupported content are not.
 /// Whether retrying could possibly help.
 ///
-/// A 4xx is the server saying the request itself is wrong - bad credentials, an unknown
-/// channel - and repeating it unchanged cannot succeed. A 5xx is the server saying it could
-/// not serve the request *now*, which is exactly the upstream spin-up case the plan
-/// documents, so those stay retryable.
+/// Only the statuses that genuinely mean "this request can never succeed" are permanent:
+/// 400 (malformed), 401 (bad credentials), 404 (no such channel) and 410 (gone). Other
+/// 4xx are frequently temporary on these backends and are retried within the normal
+/// bounded budget:
+/// - 403 is what many Xtream panels return for "max connections reached", including
+///   while the previous connection of a quick station switch is still being released;
+/// - 408 (request timeout) and 429 (rate limited) are retryable by definition.
+///
+/// A 5xx is the server saying it could not serve the request *now* (the upstream spin-up
+/// case), so those stay retryable too.
 fn classify(error: &SourceError) -> ErrorClass {
     match error {
         SourceError::Unsupported(_) => ErrorClass::Permanent,
-        SourceError::Status { status, .. } if (400..500).contains(status) => ErrorClass::Permanent,
+        SourceError::Status {
+            status: 400 | 401 | 404 | 410,
+            ..
+        } => ErrorClass::Permanent,
         _ => ErrorClass::Transient,
     }
 }
@@ -1900,5 +1990,63 @@ mod buffer_settings_tests {
             .validate()
             .is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod classify_and_starvation_tests {
+    use super::*;
+
+    fn status(status: u16) -> SourceError {
+        SourceError::Status {
+            status,
+            detail: None,
+            retry_after_ms: None,
+        }
+    }
+
+    #[test]
+    fn only_requests_that_can_never_succeed_are_permanent() {
+        for code in [400, 401, 404, 410] {
+            assert_eq!(
+                classify(&status(code)),
+                ErrorClass::Permanent,
+                "HTTP {code}"
+            );
+        }
+        // Connection limits, timeouts, rate limits and server trouble are all retried.
+        for code in [403, 408, 429, 500, 502, 503, 504] {
+            assert_eq!(
+                classify(&status(code)),
+                ErrorClass::Transient,
+                "HTTP {code}"
+            );
+        }
+        assert_eq!(
+            classify(&SourceError::Unsupported("html".into())),
+            ErrorClass::Permanent
+        );
+        assert_eq!(
+            classify(&SourceError::Network("reset".into())),
+            ErrorClass::Transient
+        );
+    }
+
+    #[test]
+    fn starvation_counts_only_after_playback_and_resets_when_audio_returns() {
+        let mut starvation = Starvation::default();
+        let timeout = Duration::from_millis(30);
+        // Initial buffering is the connect watchdog's job, not this one.
+        assert!(!starvation.update(BufferState::Buffering, false, timeout));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!starvation.update(BufferState::Buffering, false, timeout));
+
+        assert!(!starvation.update(BufferState::Buffering, true, timeout));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(starvation.update(BufferState::Buffering, true, timeout));
+
+        // Audio returning resets the clock.
+        assert!(!starvation.update(BufferState::Playing, true, timeout));
+        assert!(!starvation.update(BufferState::Buffering, true, timeout));
     }
 }

@@ -48,7 +48,7 @@ impl XtreamCredentials {
 /// username and password in its query string.
 fn describe(action: &str, error: &NetworkError) -> String {
     match error {
-        NetworkError::Status { status, detail } => match detail {
+        NetworkError::Status { status, detail, .. } => match detail {
             Some(detail) => format!("{action} failed: {detail} (HTTP {})", status.as_u16()),
             None => format!("{action} failed: HTTP {}", status.as_u16()),
         },
@@ -186,6 +186,7 @@ mod tests {
         let error = NetworkError::Status {
             status: reqwest::StatusCode::UNAUTHORIZED,
             detail: None,
+            retry_after: None,
         };
         assert_eq!(
             describe("get_live_streams", &error),

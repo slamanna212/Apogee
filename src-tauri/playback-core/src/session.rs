@@ -129,6 +129,20 @@ pub fn retry_delay_ms(attempt: u32) -> u64 {
 /// would retry forever.
 pub const STABLE_PLAY_RESET_MS: u64 = 30_000;
 
+/// Consecutive failed attempts, with no audible playback in between, after which a proven
+/// extension stops being trusted and attempts alternate again. Which extension works can
+/// change under a live provider (the backend quirks list records exactly that), so "it
+/// played once" must not pin every later reconnect to an endpoint that has since broken.
+/// One failure is still retried on the proven extension: a single drop is far more often
+/// the network than the endpoint.
+pub const PROVEN_EXTENSION_MAX_FAILURES: u32 = 2;
+
+/// The other URL extension.
+#[must_use]
+pub fn other_extension(extension: &str) -> &'static str {
+    if extension == ".ts" { ".m3u8" } else { ".ts" }
+}
+
 /// A point-in-time view for the UI. Carries both identity and ordering so a late snapshot
 /// cannot overwrite a newer event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -169,6 +183,12 @@ pub struct Controller {
     /// Once known, reconnects stick to it instead of alternating: which extension works is
     /// only uncertain until one has.
     proven_extension: Option<&'static str>,
+    /// The extension the attempt currently in flight is using. Recorded rather than
+    /// re-derived from the attempt number, so the extension proven by `on_audible` is
+    /// always the one that actually played.
+    current_extension: &'static str,
+    /// Failed attempts since audio was last audible (or since `play`).
+    failures_since_audible: u32,
 }
 
 impl Default for Controller {
@@ -194,6 +214,8 @@ impl Controller {
             playing_since_ms: None,
             connect_started_ms: None,
             proven_extension: None,
+            current_extension: ".ts",
+            failures_since_audible: 0,
         }
     }
 
@@ -221,8 +243,26 @@ impl Controller {
         self.playing_since_ms = None;
         self.connect_started_ms = Some(now_ms);
         self.proven_extension = None;
+        self.current_extension = Self::extension_for_attempt(0);
+        self.failures_since_audible = 0;
         self.bump();
         self.generation
+    }
+
+    /// Start the session just begun by [`Self::play`] on an extension already known to work
+    /// for this station (e.g. from an earlier play, or the session a device switch replaced),
+    /// instead of rediscovering it by failing on the other one first. It is treated as
+    /// proven, so it is subject to the same [`PROVEN_EXTENSION_MAX_FAILURES`] unpinning.
+    pub fn prefer_extension(&mut self, extension: &str) {
+        let extension = if extension == ".m3u8" { ".m3u8" } else { ".ts" };
+        self.proven_extension = Some(extension);
+        self.current_extension = extension;
+    }
+
+    /// The extension proven to play for the current station, if any.
+    #[must_use]
+    pub fn proven_extension(&self) -> Option<&'static str> {
+        self.proven_extension
     }
 
     /// Accept a stop. Invalidates the current session by taking a new generation, so work
@@ -239,6 +279,8 @@ impl Controller {
         self.playing_since_ms = None;
         self.connect_started_ms = None;
         self.proven_extension = None;
+        self.current_extension = Self::extension_for_attempt(0);
+        self.failures_since_audible = 0;
         self.bump();
         self.generation
     }
@@ -277,12 +319,27 @@ impl Controller {
         }
     }
 
-    /// The extension the next attempt should use: the one already proven to play for this
-    /// station, otherwise the alternating sequence.
+    /// The extension the attempt being started should use: `.ts` after `play`, the
+    /// preferred one after [`Self::prefer_extension`], and after a failure whatever
+    /// [`Self::on_error`] chose.
     #[must_use]
     pub fn next_extension(&self) -> &'static str {
-        self.proven_extension
-            .unwrap_or_else(|| Self::extension_for_attempt(self.attempt))
+        self.current_extension
+    }
+
+    /// Chooses the extension for the attempt after a failure: stick with a proven one until
+    /// it has failed [`PROVEN_EXTENSION_MAX_FAILURES`] times running, otherwise alternate.
+    fn choose_retry_extension(&mut self) -> &'static str {
+        let extension = match self.proven_extension {
+            Some(proven) if self.failures_since_audible < PROVEN_EXTENSION_MAX_FAILURES => proven,
+            Some(proven) => {
+                self.proven_extension = None;
+                other_extension(proven)
+            }
+            None => other_extension(self.current_extension),
+        };
+        self.current_extension = extension;
+        extension
     }
 
     /// Report that the transport connected but audio is not flowing yet.
@@ -308,9 +365,10 @@ impl Controller {
         if self.playing_since_ms.is_none() {
             self.playing_since_ms = Some(now_ms);
         }
-        // The attempt now playing used the extension for the current attempt number.
-        self.proven_extension
-            .get_or_insert(Self::extension_for_attempt(self.attempt));
+        // Prove the extension this attempt actually used (replacing any older proof, which
+        // may have been unpinned after it stopped working).
+        self.proven_extension = Some(self.current_extension);
+        self.failures_since_audible = 0;
         self.state = PlaybackState::Playing;
         self.buffering_reason = None;
         self.error = None;
@@ -354,6 +412,7 @@ impl Controller {
         let started = *self.connect_started_ms.get_or_insert(now_ms);
         let elapsed = now_ms.saturating_sub(started);
         self.attempt += 1;
+        self.failures_since_audible = self.failures_since_audible.saturating_add(1);
 
         // Two independent limits, and giving up needs BOTH to be spent. The attempt count
         // stops a slow endpoint being retried forever; the wall-clock budget stops a
@@ -376,7 +435,7 @@ impl Controller {
         Some(Next::Retry {
             attempt: self.attempt,
             delay_ms: retry_delay_ms(self.attempt),
-            extension: self.next_extension(),
+            extension: self.choose_retry_extension(),
         })
     }
 

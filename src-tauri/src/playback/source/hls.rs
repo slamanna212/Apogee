@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use apogee_playback_core::detect::{is_encrypted_playlist, Unsupported};
 use apogee_playback_core::pipeline::{HlsIngest, PipelineError, SourceEvent};
-use hls_runtime::client::{Action, HlsClient};
+use hls_runtime::client::{Action, HlsClient, ResourceId};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -66,6 +66,17 @@ const NULL_TS_PACKET: [u8; 188] = {
     packet
 };
 
+/// How many of a live playlist's newest segments to start from.
+///
+/// hls-runtime requests every segment listed in the first playlist, oldest first. For a
+/// live stream that starts playback as far behind live as the window allows - so the
+/// now-playing metadata (which follows the live broadcast) can name the wrong song - and
+/// right at the edge where segments roll out of the window, where every later rebuffer or
+/// reconnect pushes the next fetch towards a 404 and an audible skip. RFC 8216 section
+/// 6.3.3 says a client should start no closer than three target durations from the end;
+/// three segments is that, and still fills the decoded buffer immediately.
+const LIVE_EDGE_SEGMENTS: usize = 3;
+
 /// Drives one HLS media-playlist session end to end.
 pub struct HlsSource {
     client: HlsClient,
@@ -79,6 +90,11 @@ pub struct HlsSource {
     pending: VecDeque<SourceEvent>,
     actions: VecDeque<Action>,
     playlist_received_at: Instant,
+    /// Segments from the first playlist skipped to start near the live edge. Retired with
+    /// a stand-in once real audio has initialised the client (see `retire_skipped`).
+    skipped_initial: Vec<ResourceId>,
+    /// Whether any real segment has been delivered to the client yet.
+    delivered_real: bool,
 }
 
 impl HlsSource {
@@ -125,7 +141,19 @@ impl HlsSource {
         client
             .on_playlist(initial_body)
             .map_err(|error| SourceError::Demux(redact_text(&error.to_string())))?;
-        let actions = scheduled_actions(&mut client);
+        let mut actions = scheduled_actions(&mut client);
+        let skipped_initial = if is_live_playlist(initial_body) {
+            trim_to_live_edge(&mut actions, LIVE_EDGE_SEGMENTS)
+        } else {
+            Vec::new()
+        };
+        if !skipped_initial.is_empty() {
+            log::debug!(
+                "starting live HLS {} segment(s) from the end; skipped {} older segment(s)",
+                LIVE_EDGE_SEGMENTS,
+                skipped_initial.len()
+            );
+        }
         Ok(Self {
             client,
             ingest: HlsIngest::new(),
@@ -134,6 +162,8 @@ impl HlsSource {
             pending: VecDeque::new(),
             actions,
             playlist_received_at: Instant::now(),
+            skipped_initial,
+            delivered_real: false,
         })
     }
 
@@ -273,13 +303,20 @@ impl HlsSource {
                         };
                         self.client
                             .on_resource(id, &bytes)
-                            .map_err(|error| SourceError::Demux(redact_text(&error.to_string())))
+                            .map_err(|error| SourceError::Demux(redact_text(&error.to_string())))?;
+                        self.delivered_real = true;
+                        self.retire_skipped();
+                        Ok(())
                     }
                     Err(NetworkError::Cancelled) => Err(SourceError::Cancelled),
                     Err(error) => {
                         // Out of retries. Skip the segment: a short gap is far better than
                         // ending the session and discarding everything already buffered.
-                        if self.client.on_resource(id, &NULL_TS_PACKET).is_ok() {
+                        // Only once real audio has initialised the client, though: before
+                        // that, the stand-in would become the stream's (empty) init section.
+                        if self.delivered_real
+                            && self.client.on_resource(id, &NULL_TS_PACKET).is_ok()
+                        {
                             log::warn!(
                                 "skipping HLS segment after {} failed retries: {}",
                                 SEGMENT_RETRY_DELAYS.len(),
@@ -310,6 +347,51 @@ impl HlsSource {
             _ => Ok(()),
         }
     }
+}
+
+impl HlsSource {
+    /// Marks the startup segments skipped by [`trim_to_live_edge`] as delivered, so the
+    /// client's bookkeeping is clean (and a later `#EXT-X-ENDLIST` can still be reported).
+    /// Only safe after a real segment: hls-runtime builds its init section from the first
+    /// segment it demuxes. Errors are ignored on purpose - reporting `on_error` would make
+    /// the client re-request an old segment out of order.
+    fn retire_skipped(&mut self) {
+        for id in self.skipped_initial.drain(..) {
+            let _ = self.client.on_resource(id, &NULL_TS_PACKET);
+        }
+    }
+}
+
+/// Whether a media playlist is live (still growing). A playlist with `#EXT-X-ENDLIST` is
+/// complete and plays from its start.
+fn is_live_playlist(body: &[u8]) -> bool {
+    !body
+        .windows(b"#EXT-X-ENDLIST".len())
+        .any(|w| w.eq_ignore_ascii_case(b"#EXT-X-ENDLIST"))
+}
+
+/// Drops all but the newest `keep` whole-segment fetches from the first playlist's queued
+/// actions, returning the skipped ids. Left untouched for fMP4/CMAF (an init section is
+/// queued) and low-latency (parts are queued) playlists, whose startup this does not
+/// model; only classic TS-segment HLS is trimmed.
+fn trim_to_live_edge(actions: &mut VecDeque<Action>, keep: usize) -> Vec<ResourceId> {
+    let mut segments = Vec::new();
+    for action in actions.iter() {
+        if let Action::FetchResource { id, .. } = action {
+            match id {
+                ResourceId::Segment { .. } => segments.push(*id),
+                _ => return Vec::new(),
+            }
+        }
+    }
+    if segments.len() <= keep {
+        return Vec::new();
+    }
+    let skipped: Vec<ResourceId> = segments[..segments.len() - keep].to_vec();
+    actions.retain(
+        |action| !matches!(action, Action::FetchResource { id, .. } if skipped.contains(id)),
+    );
+    skipped
 }
 
 /// hls-runtime 0.6 queues resources, then FetchPlaylist, then WaitMs. Servicing
@@ -491,5 +573,101 @@ mod scheduling_tests {
                 ..
             })
         ));
+    }
+
+    fn live_playlist(first: u64, count: u64) -> String {
+        let mut playlist =
+            format!("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:{first}\n");
+        for msn in first..first + count {
+            playlist.push_str(&format!("#EXTINF:6,\n{msn}.ts\n"));
+        }
+        playlist
+    }
+
+    fn segment_ids(actions: &VecDeque<Action>) -> Vec<u64> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::FetchResource {
+                    id: ResourceId::Segment { msn },
+                    ..
+                } => Some(*msn),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_live_playlist_starts_three_segments_from_the_end() {
+        let mut client = client();
+        let body = live_playlist(100, 6);
+        client.on_playlist(body.as_bytes()).unwrap();
+        let mut actions = scheduled_actions(&mut client);
+        assert!(is_live_playlist(body.as_bytes()));
+        let skipped = trim_to_live_edge(&mut actions, LIVE_EDGE_SEGMENTS);
+        assert_eq!(segment_ids(&actions), [103, 104, 105]);
+        assert_eq!(skipped.len(), 3);
+        // The reload is still scheduled.
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, Action::FetchPlaylist { .. })));
+    }
+
+    #[test]
+    fn a_short_or_ended_playlist_is_not_trimmed() {
+        let mut client = client();
+        client.on_playlist(live_playlist(0, 2).as_bytes()).unwrap();
+        let mut actions = scheduled_actions(&mut client);
+        assert!(trim_to_live_edge(&mut actions, LIVE_EDGE_SEGMENTS).is_empty());
+        assert_eq!(segment_ids(&actions), [0, 1]);
+
+        assert!(!is_live_playlist(
+            b"#EXTM3U\n#EXTINF:6,\n0.ts\n#EXT-X-ENDLIST\n"
+        ));
+    }
+
+    #[test]
+    fn skipped_segments_are_retired_only_after_real_audio_and_never_refetched() {
+        let fixture = include_bytes!("../../../playback-core/tests/fixtures/aac-0.ts");
+        let mut client = client();
+        client.on_playlist(live_playlist(0, 5).as_bytes()).unwrap();
+        let mut actions = scheduled_actions(&mut client);
+        let skipped = trim_to_live_edge(&mut actions, LIVE_EDGE_SEGMENTS);
+        assert_eq!(segment_ids(&actions), [2, 3, 4]);
+
+        // First real segment initialises the client with the real audio track...
+        client
+            .on_resource(ResourceId::Segment { msn: 2 }, fixture)
+            .unwrap();
+        // ...and only then are the skipped ones retired with the stand-in.
+        for id in skipped {
+            client.on_resource(id, &NULL_TS_PACKET).unwrap();
+        }
+        let mut ingest = HlsIngest::new();
+        let mut track = false;
+        let mut samples = 0;
+        while let Some(output) = client.next_output() {
+            for event in ingest.translate(output).unwrap() {
+                match event {
+                    SourceEvent::Track(_) => track = true,
+                    SourceEvent::Access(_) => samples += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(track, "the real segment must define the audio track");
+        assert!(
+            samples > 0,
+            "audio must flow after starting at the live edge"
+        );
+
+        // A reload lists the old segments again; only genuinely new audio is fetched.
+        client.on_playlist(live_playlist(0, 6).as_bytes()).unwrap();
+        let reload = scheduled_actions(&mut client);
+        assert_eq!(
+            segment_ids(&reload),
+            [5],
+            "skipped segments must not be refetched"
+        );
     }
 }

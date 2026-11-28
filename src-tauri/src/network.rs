@@ -116,6 +116,9 @@ pub enum NetworkError {
     Status {
         status: StatusCode,
         detail: Option<String>,
+        /// The server's `Retry-After`, when it sent one as delta-seconds. Callers that
+        /// retry should wait at least this long.
+        retry_after: Option<Duration>,
     },
     /// The continuous-TS profile detected no data for longer than its
     /// configured stall timeout, despite the connection never closing.
@@ -139,7 +142,7 @@ impl fmt::Display for NetworkError {
             Self::InvalidUrl(message) => write!(f, "invalid URL: {message}"),
             Self::Cancelled => f.write_str("cancelled"),
             Self::BodyTooLarge { limit } => write!(f, "response body exceeded {limit} bytes"),
-            Self::Status { status, detail } => match detail {
+            Self::Status { status, detail, .. } => match detail {
                 Some(detail) => write!(f, "{detail} (HTTP {})", status.as_u16()),
                 None => write!(f, "unsuccessful response status {status}"),
             },
@@ -444,8 +447,21 @@ pub struct NetworkServiceConfig {
     pub continuous_ts_response_timeout: Duration,
     /// Maximum gap allowed between two chunks of a continuous-TS body
     /// before [`ContinuousTsStream::next_chunk`] reports
-    /// [`NetworkError::Stalled`].
+    /// [`NetworkError::Stalled`]. Applies in full until the body has started
+    /// flowing; after that it is the *ceiling* of an adaptive timeout (see
+    /// `continuous_ts_streaming_stall_floor`).
     pub continuous_ts_stall_timeout: Duration,
+    /// Once data is flowing, the stall timeout becomes twice the longest wait the
+    /// server has actually shown on this connection, never below this floor and never
+    /// above `continuous_ts_stall_timeout`. A live stream that delivers steadily is then
+    /// declared stalled after a few seconds - well inside the decoded cushion, so the
+    /// in-session reconnect runs while buffered audio still covers it - while a server
+    /// that legitimately pushes audio in segment-sized bursts keeps the full tolerance.
+    pub continuous_ts_streaming_stall_floor: Duration,
+    /// How long data must have been flowing before the adaptive timeout replaces the full
+    /// `continuous_ts_stall_timeout`. Long enough to see a bursty server's real gap
+    /// at least once, so its first legitimate pause is never mistaken for a stall.
+    pub continuous_ts_stall_learning_period: Duration,
     pub hls_playlist_timeout: Duration,
     pub hls_playlist_max_body_bytes: usize,
     pub hls_segment_timeout: Duration,
@@ -470,6 +486,8 @@ impl Default for NetworkServiceConfig {
             continuous_ts_connect_timeout: Duration::from_secs(20),
             continuous_ts_response_timeout: Duration::from_secs(20),
             continuous_ts_stall_timeout: Duration::from_secs(15),
+            continuous_ts_streaming_stall_floor: Duration::from_secs(5),
+            continuous_ts_stall_learning_period: Duration::from_secs(20),
             hls_playlist_timeout: Duration::from_secs(10),
             hls_playlist_max_body_bytes: 512 * 1024,
             hls_segment_timeout: Duration::from_secs(20),
@@ -494,12 +512,19 @@ pub struct NetworkService {
     json_api_max_body_bytes: usize,
     artwork: Client,
     artwork_max_body_bytes: usize,
-    continuous_ts: Client,
+    /// One client, and therefore one keep-alive connection pool, for every media request:
+    /// the continuous-TS/probe connection, HLS playlist reloads and HLS segments. They
+    /// all target the same post-redirect host, so separate clients meant separate pools
+    /// and a fresh TCP+TLS handshake per profile. The per-profile deadlines that used to
+    /// justify separate clients are applied per request instead.
+    media: Client,
     continuous_ts_response_timeout: Duration,
     continuous_ts_stall_timeout: Duration,
-    hls_playlist: Client,
+    continuous_ts_streaming_stall_floor: Duration,
+    continuous_ts_stall_learning_period: Duration,
+    hls_playlist_timeout: Duration,
     hls_playlist_max_body_bytes: usize,
-    hls_segment: Client,
+    hls_segment_timeout: Duration,
     hls_segment_max_body_bytes: usize,
     hls_segment_semaphore: Arc<Semaphore>,
 }
@@ -585,13 +610,12 @@ impl NetworkService {
             )?,
         ];
         let artwork = build_client(base_builder().timeout(config.artwork_timeout))?;
-        // No `.timeout()` call for this client - see module docs. Only the
-        // connect phase gets a deadline; the running body is governed by
-        // per-chunk stall detection in `ContinuousTsStream::next_chunk`.
-        let continuous_ts =
+        // No client-level `.timeout()` - see module docs: it would be a total deadline
+        // on the continuous body. Only the connect phase gets a client-wide deadline; HLS
+        // requests add their own total deadline per request, and the running continuous
+        // body is governed by per-chunk stall detection in `ContinuousTsStream`.
+        let media =
             build_client(base_builder().connect_timeout(config.continuous_ts_connect_timeout))?;
-        let hls_playlist = build_client(base_builder().timeout(config.hls_playlist_timeout))?;
-        let hls_segment = build_client(base_builder().timeout(config.hls_segment_timeout))?;
 
         Ok(Self {
             json_api,
@@ -600,12 +624,14 @@ impl NetworkService {
             json_api_max_body_bytes: config.json_api_max_body_bytes,
             artwork,
             artwork_max_body_bytes: config.artwork_max_body_bytes,
-            continuous_ts,
+            media,
             continuous_ts_response_timeout: config.continuous_ts_response_timeout,
             continuous_ts_stall_timeout: config.continuous_ts_stall_timeout,
-            hls_playlist,
+            continuous_ts_streaming_stall_floor: config.continuous_ts_streaming_stall_floor,
+            continuous_ts_stall_learning_period: config.continuous_ts_stall_learning_period,
+            hls_playlist_timeout: config.hls_playlist_timeout,
             hls_playlist_max_body_bytes: config.hls_playlist_max_body_bytes,
-            hls_segment,
+            hls_segment_timeout: config.hls_segment_timeout,
             hls_segment_max_body_bytes: config.hls_segment_max_body_bytes,
             hls_segment_semaphore: Arc::new(Semaphore::new(
                 config.hls_segment_max_concurrency.max(1),
@@ -797,7 +823,14 @@ impl NetworkService {
         url: &str,
         cancel: &CancellationToken,
     ) -> Result<FetchedBody, NetworkError> {
-        fetch_bounded(&self.artwork, url, self.artwork_max_body_bytes, cancel).await
+        fetch_bounded(
+            &self.artwork,
+            url,
+            None,
+            self.artwork_max_body_bytes,
+            cancel,
+        )
+        .await
     }
 
     /// HLS playlist profile: finite deadline, bounded body. Playlists are
@@ -809,8 +842,9 @@ impl NetworkService {
         cancel: &CancellationToken,
     ) -> Result<FetchedBody, NetworkError> {
         fetch_bounded(
-            &self.hls_playlist,
+            &self.media,
             url,
+            Some(self.hls_playlist_timeout),
             self.hls_playlist_max_body_bytes,
             cancel,
         )
@@ -838,8 +872,9 @@ impl NetworkService {
             }
         };
         fetch_bounded(
-            &self.hls_segment,
+            &self.media,
             url,
+            Some(self.hls_segment_timeout),
             self.hls_segment_max_body_bytes,
             cancel,
         )
@@ -857,7 +892,7 @@ impl NetworkService {
         cancel: &CancellationToken,
     ) -> Result<ContinuousTsStream, NetworkError> {
         let parsed = parse_allowed_url(url)?;
-        let request = self.continuous_ts.get(parsed);
+        let request = self.media.get(parsed);
         // `connect_timeout` (set on this client, see `with_config`) only bounds the
         // TCP/TLS handshake - it says nothing about a server that accepts the connection
         // and then never answers. That case is otherwise unbounded here (deliberately, per
@@ -875,14 +910,15 @@ impl NetworkService {
         };
         let status = response.status();
         if !status.is_success() {
-            return Err(NetworkError::Status {
-                status,
-                detail: error_detail(response).await,
-            });
+            return Err(status_error(response).await);
         }
         Ok(ContinuousTsStream {
             response,
             stall_timeout: self.continuous_ts_stall_timeout,
+            streaming_stall_floor: self.continuous_ts_streaming_stall_floor,
+            learning_period: self.continuous_ts_stall_learning_period,
+            streaming_since: None,
+            longest_wait: None,
             cancel: cancel.clone(),
         })
     }
@@ -892,6 +928,14 @@ impl NetworkService {
 pub struct ContinuousTsStream {
     response: reqwest::Response,
     stall_timeout: Duration,
+    streaming_stall_floor: Duration,
+    learning_period: Duration,
+    /// When the first non-empty chunk arrived.
+    streaming_since: Option<tokio::time::Instant>,
+    /// Longest time a `next_chunk` call has waited for data since the body started
+    /// flowing (time spent *inside* `next_chunk` only, so a caller pausing for
+    /// backpressure never inflates it). `None` until the first non-empty chunk.
+    longest_wait: Option<Duration>,
     cancel: CancellationToken,
 }
 
@@ -912,16 +956,46 @@ impl ContinuousTsStream {
     /// many times this may be called or how long the stream may run for in
     /// total (see module docs).
     pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, NetworkError> {
-        tokio::select! {
+        let timeout = self.current_stall_timeout();
+        let started = tokio::time::Instant::now();
+        let result = tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(NetworkError::Cancelled),
-            outcome = tokio::time::timeout(self.stall_timeout, self.response.chunk()) => {
+            outcome = tokio::time::timeout(timeout, self.response.chunk()) => {
                 match outcome {
                     Ok(Ok(chunk)) => Ok(chunk),
                     Ok(Err(error)) => Err(transport_error(error)),
                     Err(_elapsed) => Err(NetworkError::Stalled),
                 }
             }
+        };
+        if matches!(&result, Ok(Some(chunk)) if !chunk.is_empty()) {
+            let waited = started.elapsed();
+            // The wait for the very first chunk is connection/upstream spin-up, not the
+            // server's delivery cadence, so it does not count towards `longest_wait`.
+            self.longest_wait = Some(match self.longest_wait {
+                Some(longest) => longest.max(waited),
+                None => Duration::ZERO,
+            });
+            self.streaming_since
+                .get_or_insert_with(tokio::time::Instant::now);
+        }
+        result
+    }
+
+    /// The full stall timeout until data has flowed for the learning period; afterwards
+    /// twice the longest observed wait, clamped to `[streaming_stall_floor, stall_timeout]`
+    /// (the ceiling wins if a configuration ever puts the floor above it).
+    fn current_stall_timeout(&self) -> Duration {
+        let learned = self
+            .streaming_since
+            .is_some_and(|since| since.elapsed() >= self.learning_period);
+        match self.longest_wait {
+            Some(longest) if learned => longest
+                .saturating_mul(2)
+                .max(self.streaming_stall_floor)
+                .min(self.stall_timeout),
+            _ => self.stall_timeout,
         }
     }
 }
@@ -929,11 +1003,18 @@ impl ContinuousTsStream {
 async fn fetch_bounded(
     client: &Client,
     url: &str,
+    timeout: Option<Duration>,
     max_bytes: usize,
     cancel: &CancellationToken,
 ) -> Result<FetchedBody, NetworkError> {
     let parsed = parse_allowed_url(url)?;
-    let request = client.get(parsed);
+    let mut request = client.get(parsed);
+    if let Some(timeout) = timeout {
+        // A total deadline covering connect, headers and the whole body, exactly like the
+        // client-level `.timeout()` these profiles used to have, but per request so the
+        // shared media client can also carry unbounded continuous bodies.
+        request = request.timeout(timeout);
+    }
     let response = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(NetworkError::Cancelled),
@@ -950,12 +1031,38 @@ pub(crate) async fn read_bounded(
 ) -> Result<FetchedBody, NetworkError> {
     let status = response.status();
     if !status.is_success() {
-        return Err(NetworkError::Status {
-            status,
-            detail: error_detail(response).await,
-        });
+        return Err(status_error(response).await);
     }
     read_bounded_allowing_error_status(response, max_bytes, cancel).await
+}
+
+/// Longest `Retry-After` honoured. A server asking for longer is clamped so a misconfigured
+/// header cannot park playback for minutes.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// Builds the error for an unsuccessful response, keeping the status, any short reason in
+/// the body, and the server's requested retry delay.
+async fn status_error(response: reqwest::Response) -> NetworkError {
+    let status = response.status();
+    let retry_after = parse_retry_after(response.headers());
+    NetworkError::Status {
+        status,
+        detail: error_detail(response).await,
+        retry_after,
+    }
+}
+
+/// `Retry-After` in its delta-seconds form. The HTTP-date form is ignored (it depends on
+/// clock agreement with the server, and the providers here do not send it).
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let seconds: u64 = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER))
 }
 
 /// Extracts a short, human-readable reason from an error response body.
@@ -1314,7 +1421,8 @@ mod tests {
         ] {
             assert!(!stellar_retryable(&NetworkError::Status {
                 status,
-                detail: None
+                detail: None,
+                retry_after: None,
             }));
         }
         assert!(!stellar_retryable(&NetworkError::Cancelled));
@@ -1568,6 +1676,98 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "a server that never answers must fail fast, took {elapsed:?}"
         );
+    }
+
+    /// Writes one HTTP/1.1 chunk and flushes it, so each lands as its own read.
+    async fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) -> bool {
+        let head = format!("{:x}\r\n", data.len());
+        stream.write_all(head.as_bytes()).await.is_ok()
+            && stream.write_all(data).await.is_ok()
+            && stream.write_all(b"\r\n").await.is_ok()
+            && stream.flush().await.is_ok()
+    }
+
+    fn adaptive_stall_config() -> NetworkServiceConfig {
+        NetworkServiceConfig {
+            continuous_ts_stall_timeout: Duration::from_secs(3),
+            continuous_ts_streaming_stall_floor: Duration::from_millis(200),
+            continuous_ts_stall_learning_period: Duration::from_millis(100),
+            ..NetworkServiceConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_steady_stream_that_stops_is_declared_stalled_at_the_floor_not_the_ceiling() {
+        let (addr, _server) = spawn_server(|mut stream: TcpStream| async move {
+            let header = b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = stream.write_all(header).await;
+            for _ in 0..12 {
+                if !write_http_chunk(&mut stream, b"ts").await {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let service = NetworkService::with_config(adaptive_stall_config()).unwrap();
+        let cancel = CancellationToken::new();
+        let mut stream = service
+            .open_continuous_stream(&base_url(addr, "/live.ts"), &cancel)
+            .await
+            .unwrap();
+
+        let mut chunks = 0;
+        let started = loop {
+            let started = Instant::now();
+            match stream.next_chunk().await {
+                Ok(Some(_)) => chunks += 1,
+                Err(NetworkError::Stalled) => break started,
+                other => panic!("expected chunks then a stall, got {other:?}"),
+            }
+        };
+        assert!(
+            chunks >= 10,
+            "expected the steady chunks first, got {chunks}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "a steady stream must be declared stalled near the floor, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bursty_stream_keeps_the_tolerance_its_own_cadence_needs() {
+        let (addr, _server) = spawn_server(|mut stream: TcpStream| async move {
+            let header = b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = stream.write_all(header).await;
+            // Bursts 500 ms apart, then one 700 ms gap: far beyond the 200 ms floor, but
+            // inside twice the cadence this server has shown.
+            for gap in [500u64, 500, 700] {
+                if !write_http_chunk(&mut stream, b"burst").await {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(gap)).await;
+            }
+            let _ = write_http_chunk(&mut stream, b"late").await;
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+        });
+        let service = NetworkService::with_config(adaptive_stall_config()).unwrap();
+        let cancel = CancellationToken::new();
+        let mut stream = service
+            .open_continuous_stream(&base_url(addr, "/live.ts"), &cancel)
+            .await
+            .unwrap();
+
+        let mut total = Vec::new();
+        while let Some(chunk) = stream
+            .next_chunk()
+            .await
+            .expect("a gap within the learned cadence must not count as a stall")
+        {
+            total.extend_from_slice(&chunk);
+        }
+        assert_eq!(total, b"burstburstburstlate".to_vec());
     }
 
     #[tokio::test]
