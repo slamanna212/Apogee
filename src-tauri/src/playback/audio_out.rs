@@ -89,7 +89,9 @@ pub fn prepare(request: &DeviceRequest) -> Result<PreparedOutput, DeviceError> {
         .map_err(|e| DeviceError::Backend(e.to_string()))?;
     let format = OutputFormat::new(supported.sample_rate(), supported.channels());
     let sample_format = supported.sample_format();
-    let config = supported.into();
+    let buffer_size = preferred_buffer_size(&descriptor.backend, &supported);
+    let mut config: cpal::StreamConfig = supported.into();
+    config.buffer_size = buffer_size;
     Ok(PreparedOutput {
         device,
         descriptor,
@@ -97,6 +99,36 @@ pub fn prepare(request: &DeviceRequest) -> Result<PreparedOutput, DeviceError> {
         sample_format,
         format,
     })
+}
+
+/// Device-side buffering per callback, in milliseconds, where Apogee picks it.
+///
+/// The app already holds seconds of decoded audio in its own ring, so the device buffer only
+/// needs to ride out scheduling jitter. 50 ms per callback (PulseAudio double-buffers, so
+/// about 100 ms in the server) is generous for that while keeping volume/EQ changes prompt.
+const PULSE_CALLBACK_MS: u32 = 50;
+
+/// Chooses the callback size to request from the host.
+///
+/// Only PulseAudio gets an explicit size. With `BufferSize::Default` its server default is a
+/// ~2 s target with large, irregular requests, which both delays controls and can exceed
+/// the callback scratch buffer. ALSA stays on `Default` on purpose: cpal documents that
+/// forcing period sizes there misbehaves on the PipeWire ALSA plugin, and the other
+/// platforms' defaults are already sensible.
+fn preferred_buffer_size(
+    backend: &str,
+    supported: &cpal::SupportedStreamConfig,
+) -> cpal::BufferSize {
+    if backend != "PulseAudio" {
+        return cpal::BufferSize::Default;
+    }
+    let wanted = supported.sample_rate() * PULSE_CALLBACK_MS / 1000;
+    match supported.buffer_size() {
+        cpal::SupportedBufferSize::Range { min, max } => {
+            cpal::BufferSize::Fixed(wanted.clamp(*min, (*max).max(*min)))
+        }
+        cpal::SupportedBufferSize::Unknown => cpal::BufferSize::Fixed(wanted.max(1)),
+    }
 }
 
 impl PreparedOutput {
@@ -268,10 +300,16 @@ where
     T: cpal::SizedSample + cpal::FromSample<f32> + Send + 'static,
 {
     let channels = config.channels.max(1) as usize;
+    // Hosts may hand over more than they advertised (a fixed size is a request, not a
+    // promise), and a callback larger than this scratch buffer is emitted as silence. So
+    // size it for one full second of audio, or four requested callbacks if that is larger:
+    // a few hundred KiB, allocated once, removes that failure mode entirely.
+    let one_second = config.sample_rate as usize;
     let max_frames = match config.buffer_size {
-        cpal::BufferSize::Fixed(frames) => frames as usize,
-        cpal::BufferSize::Default => 8192,
-    };
+        cpal::BufferSize::Fixed(frames) => (frames as usize * 4).max(one_second),
+        cpal::BufferSize::Default => one_second,
+    }
+    .max(8192);
     let sample_rate = config.sample_rate;
     let mut scratch = vec![0.0f32; max_frames.max(1) * channels];
     let mut equalizer = initial_equalizer(config.sample_rate, channels, &mut pipeline.controls);

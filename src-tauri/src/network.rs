@@ -747,7 +747,7 @@ impl NetworkService {
             () = cancel.cancelled() => return Err(NetworkError::Cancelled),
             result = request.send() => result.map_err(transport_error),
         };
-        let response = response.map_err(|error| {
+        let response = response.inspect_err(|error| {
             if stellar {
                 log::debug!(
                     "stellar HTTP transport failure id={request_id}: elapsed_ms={} error={}",
@@ -755,7 +755,6 @@ impl NetworkService {
                     diagnostic_text(&error.to_string(), headers)
                 );
             }
-            error
         })?;
         *peer_family = response
             .remote_addr()

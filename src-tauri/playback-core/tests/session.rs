@@ -393,3 +393,34 @@ fn a_fast_failing_endpoint_is_not_hammered() {
         "{requests} requests inside {CONNECT_BUDGET_MS}ms is hammering the server"
     );
 }
+
+#[test]
+fn reconnects_after_playback_reuse_the_extension_that_worked() {
+    let mut c = Controller::new();
+    let generation = c.play("s", 0);
+    // Attempt 0 (.ts) fails; attempt 1 (.m3u8) is the one that plays.
+    let Some(Next::Retry { extension, .. }) =
+        c.on_error(generation, ErrorClass::Transient, "boom", 10)
+    else {
+        panic!("expected a retry");
+    };
+    assert_eq!(extension, ".m3u8");
+    c.on_audible(generation, 20);
+
+    // Lost much later: every reconnect keeps using .m3u8 rather than alternating.
+    for (i, now) in [60_000u64, 61_000, 62_000].into_iter().enumerate() {
+        let Some(Next::Retry { extension, .. }) =
+            c.on_error(generation, ErrorClass::Transient, "lost", now)
+        else {
+            panic!("expected retry {i}");
+        };
+        assert_eq!(
+            extension, ".m3u8",
+            "retry {i} must reuse the proven extension"
+        );
+    }
+
+    // A new play forgets it.
+    c.play("s", 100_000);
+    assert_eq!(c.next_extension(), ".ts");
+}

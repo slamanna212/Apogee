@@ -8,17 +8,21 @@ Apogee is a Tauri (Rust + React/TypeScript) desktop app that acts as a radio tun
 
 ## Commands
 
-- `npm run dev` — Vite dev server only (frontend, no Tauri shell)
-- `npm run tauri dev` — full app in dev mode (spawns Tauri, which runs `npm run dev` for the frontend)
-- `npm run build` — typecheck (`tsc -b`) + Vite production build of the frontend
-- `npm run tauri build` — full native app bundle
-- `npm run lint` — oxlint over the frontend
-- `npm test` — vitest run over the frontend (`src/**/*.test.ts`, colocated with the code under test)
+The package manager is **pnpm** (version pinned by `packageManager` in `package.json`; use Corepack or a matching global pnpm). `pnpm-workspace.yaml` holds its settings: `engineStrict` (Node 24 only, per `engines`) and a 7-day `minimumReleaseAge`, so a freshly published dependency version will not resolve until it has aged a week. Dependabot's `cooldown` mirrors that.
+
+- `pnpm dev` — Vite dev server only (frontend, no Tauri shell)
+- `pnpm tauri dev` — full app in dev mode (spawns Tauri, which runs `pnpm dev` for the frontend)
+- `pnpm build` — typecheck (`tsc -b`) + Vite production build of the frontend
+- `pnpm tauri build` — full native app bundle
+- `pnpm lint` — oxlint over the frontend
+- `pnpm test` — vitest run over the frontend (`src/**/*.test.ts`, colocated with the code under test)
 - `cargo build` / `cargo check` (run from `src-tauri/`) — build/check the Rust backend directly
 - `cargo test --workspace` (run from `src-tauri/`) — Rust tests across the app and `playback-core`
 
 No external media player is required at runtime. Audio is decoded in-process and written to the
-system audio device through CPAL.
+system audio device through CPAL. On Linux, CPAL's pure-Rust PulseAudio host is compiled in and
+preferred (PipeWire desktops serve it via pipewire-pulse); ALSA is the fallback when no Pulse
+server is running.
 
 **Build prerequisite on Linux:** ALSA development headers (`libasound2-dev` on Debian/Ubuntu,
 `alsa-lib-devel` on Fedora). CPAL links ALSA dynamically, so *end users* need only the runtime
@@ -35,6 +39,8 @@ library, which every desktop already has; the `-dev` package is needed to compil
 - **`src-tauri/src/`** (Rust, backend/native layer):
   - `network.rs` — the single HTTP layer. One `NetworkService` owning per-purpose Reqwest clients (JSON API, artwork, continuous TS, HLS playlist, HLS segment), each with its own policy. The continuous-TS profile deliberately has **no total request timeout** (a live stream runs for hours); it uses a connect deadline plus per-chunk stall detection. Credentials live in URL *path segments* here, so redaction strips the whole path and also sanitises Reqwest error strings, which embed URLs.
   - `playback/` — the engine. `source/` detects and reads (direct TS or HLS), `engine.rs` wires the stages, `audio_out.rs` owns the CPAL stream on its own thread (`cpal::Stream` is not `Send` everywhere; never "fix" that with an unsafe impl), `device.rs` enumerates and migrates devices, `commands.rs` is the only Tauri-facing part. Threading rule: network on Tokio, demux/decode/EQ/resample on a **dedicated OS thread**, and the audio callback only pops a lock-free ring.
+    - **Resilience lives inside the session.** Once a stream has delivered audio, a dropped connection is reopened in place (`engine.rs` `pump_source`, bounded backoff) while the ring keeps playing; HLS retries a failed segment/playlist in place and skips a segment that stays unreachable (`source/hls.rs`). Only when those are spent does the session fail and the controller's buffer-discarding retry run. Undecodable frames are dropped, not fatal (`pipeline.rs`).
+    - **Buffering adapts.** Each underrun raises the session's start threshold, and drift correction (`output.rs` `DriftController`) nudges the resample ratio by ≤0.2% to hold the ring near a target, which both cancels device/source clock drift and slowly grows the cushion on real-time streams.
   - `playback-core/` (separate crate, no Tauri dependency) — `detect.rs` (bounded content probe), `pipeline.rs` (the convergence point where both source paths meet as compressed access units), `decode.rs` (Symphonia), `dsp.rs` (10-band EQ + gain), `output.rs` (PCM ring, channel conversion, resampling), `session.rs` (generation-safe state machine), `analysis.rs` (spectrum FFT).
   - `secrets.rs` — thin wrapper around the OS keyring (`keyring` crate) for storing the Xtream password and StellarTunerLog API key outside of the plaintext settings file.
   - `media_session.rs` — OS-level media session integration (`souvlaki`) so play/pause/toggle from OS media keys/notification comes back into the app as a `media-control-event`.
@@ -53,7 +59,7 @@ library, which every desktop already has; the `-dev` package is needed to compil
 
 ### Key flow
 
-Settings (Xtream base URL/credentials + category; an optional StellarTunerLog API key needed only for per-channel play history) → `channelStore.fetchChannels` loads the channel list → user selects a channel → `playerStore` sends a typed `StationRequest` to `player_play` → **Rust** builds the stream URL (`{baseUrl}/live/{user}/{pass}/{streamId}{extension}`, alternating `.ts` and `.m3u8` across attempts), detects whether the body is MPEG-TS or an HLS playlist from its bytes rather than its extension, demuxes, decodes and plays it → state flows back as `player-snapshot` events → in parallel, `channelStore.pollNowPlaying` periodically fetches StellarTunerLog and fuzzy-matches it onto channels for display and OS media session metadata.
+Settings (Xtream base URL/credentials + category; an optional StellarTunerLog API key needed only for per-channel play history) → `channelStore.fetchChannels` loads the channel list → user selects a channel → `playerStore` sends a typed `StationRequest` to `player_play` → **Rust** builds the stream URL (`{baseUrl}/live/{user}/{pass}/{streamId}{extension}`, alternating `.ts` and `.m3u8` across attempts until one has played, then sticking with it), detects whether the body is MPEG-TS or an HLS playlist from its bytes rather than its extension, demuxes, decodes and plays it → state flows back as `player-snapshot` events → in parallel, `channelStore.pollNowPlaying` periodically fetches StellarTunerLog and fuzzy-matches it onto channels for display and OS media session metadata.
 
 ### Backend quirks (see `docs/milestone-0-findings.md`)
 

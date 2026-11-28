@@ -7,8 +7,8 @@ moving on.
 Every claim marked **[verified]** was reproduced by running the code, not
 inferred from reading it.
 
-**Toolchain note.** The repo pins Node `>=24 <25` with `engine-strict=true`
-in `.npmrc`. Use Node 24 or `npm ci` refuses to run. The Rust side needs the
+**Toolchain note.** The repo pins Node `>=24 <25` with `engineStrict: true`
+in `pnpm-workspace.yaml`. Use Node 24 or `pnpm install` refuses to run. The Rust side needs the
 bundled mpv present before `cargo check` will succeed (`tauri.linux.conf.json`
 declares `binaries/mpv` as a bundle resource): run
 `node scripts/fetch-mpv.mjs auto` first if `src-tauri/binaries/` is empty.
@@ -16,7 +16,7 @@ declares `binaries/mpv` as a bundle resource): run
 **Verification commands** (run after each fix, all currently pass):
 
 ```bash
-npm run build && npm run lint && npm test
+pnpm build && pnpm lint && pnpm test
 cd src-tauri && cargo check --all-targets && cargo clippy --all-targets && cargo test
 ```
 
@@ -434,7 +434,7 @@ Three distinct issues in `.github/workflows/`:
    `TAURI_SIGNING_PRIVATE_KEY`, `STELLAR_API_KEY` and `LASTFM_SHARED_SECRET`.
 2. **Third-party code runs on the signing runner pool.** `pr-ci.yml` routes both
    `slamanna212` *and* `dependabot[bot]` to the self-hosted `rapture-apogee`
-   runner, then runs `npm ci` — which executes arbitrary lifecycle scripts from
+   runner, then runs `pnpm install` — which executes arbitrary lifecycle scripts from
    whatever dependency version the bot is proposing.
 3. **No dependency-audit gate**, and `actions/checkout` leaves the job token in
    `.git/config` while that third-party code runs.
@@ -466,7 +466,7 @@ runs-on: ${{ github.actor == 'slamanna212' && 'rapture-apogee' || 'ubuntu-latest
 ```
 
 This is the highest-value change in this section and the lowest-risk. Prefer it
-over `npm ci --ignore-scripts`, which risks breaking `oxlint`/`vite`'s
+over `pnpm install --ignore-scripts`, which risks breaking `oxlint`/`vite`'s
 platform-binary resolution; if you also want `--ignore-scripts`, add it
 separately and confirm lint and typecheck still pass before keeping it.
 
@@ -482,7 +482,7 @@ blindly.
 - triggers: `pull_request`, plus `schedule` weekly, plus `workflow_dispatch`
 - `permissions: contents: read`
 - `runs-on: ubuntu-latest`
-- steps: `npm ci` then `npm audit --audit-level=high`; install `cargo-audit`
+- steps: `pnpm install --frozen-lockfile` then `pnpm audit --audit-level=high`; install `cargo-audit`
   (`taiki-e/install-action` or `cargo install cargo-audit --locked`) then
   `cargo audit` in `src-tauri`.
 

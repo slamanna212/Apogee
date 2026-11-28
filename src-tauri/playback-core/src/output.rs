@@ -26,11 +26,11 @@
 //! calls, but is not required to be allocation-free the way the consumer side is.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 use rubato::audioadapter_buffers::owned::InterleavedOwned;
-use rubato::{Async, FixedAsync, PolynomialDegree, Resampler as _};
+use rubato::{Adjustable as _, Async, FixedAsync, PolynomialDegree, Resampler as _};
 
 /// The sample rate and channel count the output device actually negotiated.
 ///
@@ -106,17 +106,20 @@ impl RingProducer {
             0,
             "interleaved buffer length must be a multiple of the channel count"
         );
-        let mut written_samples = 0usize;
-        for &sample in interleaved {
-            if self.inner.push(sample).is_err() {
-                break;
-            }
-            written_samples += 1;
+        // One chunk reservation per call instead of an atomic round-trip per sample. Only
+        // whole frames are ever written, so a full ring can never split a frame.
+        let free_frames = self.inner.slots() / self.channels;
+        let frames = free_frames.min(interleaved.len() / self.channels);
+        if frames == 0 {
+            return 0;
         }
-        // Only whole frames are ever guaranteed contiguous by the caller; if we stopped
-        // mid-frame (ring filled exactly between channels of one frame) round down so we
-        // never report a partial frame as written.
-        written_samples / self.channels
+        let samples = frames * self.channels;
+        match self.inner.write_chunk_uninit(samples) {
+            Ok(chunk) => {
+                chunk.fill_from_iter(interleaved[..samples].iter().copied()) / self.channels
+            }
+            Err(_) => 0,
+        }
     }
 
     /// Frames currently occupying the ring (best-effort: the consumer may be draining
@@ -156,19 +159,25 @@ impl RingConsumer {
             0,
             "output buffer length must be a multiple of the channel count"
         );
-        let mut filled_samples = 0usize;
-        for slot in out.iter_mut() {
-            match self.inner.pop() {
-                Ok(sample) => {
-                    *slot = sample;
-                    filled_samples += 1;
-                }
-                Err(_) => {
-                    *slot = 0.0;
-                }
+        // Whole frames only, read as (at most two) contiguous slices: one atomic commit per
+        // callback rather than one per sample.
+        let available_frames = self.inner.slots() / self.channels;
+        let frames = available_frames.min(out.len() / self.channels);
+        let samples = frames * self.channels;
+        if samples > 0 {
+            if let Ok(chunk) = self.inner.read_chunk(samples) {
+                let (first, second) = chunk.as_slices();
+                out[..first.len()].copy_from_slice(first);
+                out[first.len()..samples].copy_from_slice(second);
+                chunk.commit_all();
+            } else {
+                // Unreachable: `slots()` already proved this many samples are readable.
+                out.fill(0.0);
+                return 0;
             }
         }
-        filled_samples / self.channels
+        out[samples..].fill(0.0);
+        frames
     }
 
     /// Frames currently available to read. RT-safe (a single atomic load), so it is
@@ -265,10 +274,8 @@ impl ChannelConverter {
 pub const DEFAULT_RESAMPLE_CHUNK_FRAMES: usize = 1024;
 
 /// How far the resample ratio is allowed to drift from the ratio the resampler was built
-/// with (relative). Kept generous even though this module never calls
-/// `set_resample_ratio`: it's a rubato constructor requirement, not a runtime feature used
-/// here (no clock-drift correction is implemented, per the plan, until measurement shows
-/// it's needed).
+/// with (relative). A rubato constructor requirement; [`DriftController`] only ever asks
+/// for a fraction of a percent, far inside this bound.
 const MAX_RESAMPLE_RATIO_RELATIVE: f64 = 8.0;
 
 /// Error building or driving the resampler. Wraps rubato's own error types rather than
@@ -333,13 +340,30 @@ impl PcmResampler {
         device: OutputFormat,
         chunk_frames: usize,
     ) -> Result<Self, ResampleError> {
-        let channels = device.channels.max(1) as usize;
         if source_rate == device.sample_rate || source_rate == 0 {
             return Ok(Self {
-                channels,
+                channels: device.channels.max(1) as usize,
                 stage: ResampleStage::Bypass,
             });
         }
+        Self::active(source_rate, device, chunk_frames)
+    }
+
+    /// Like [`Self::new`], but never bypasses, even at equal rates, so the playback rate
+    /// can be nudged later with [`Self::set_rate_adjust`] for clock-drift correction.
+    pub fn new_adjustable(source_rate: u32, device: OutputFormat) -> Result<Self, ResampleError> {
+        if source_rate == 0 {
+            return Self::new(source_rate, device);
+        }
+        Self::active(source_rate, device, DEFAULT_RESAMPLE_CHUNK_FRAMES)
+    }
+
+    fn active(
+        source_rate: u32,
+        device: OutputFormat,
+        chunk_frames: usize,
+    ) -> Result<Self, ResampleError> {
+        let channels = device.channels.max(1) as usize;
         let ratio = f64::from(device.sample_rate) / f64::from(source_rate);
         let engine = Async::<f32>::new_poly(
             ratio,
@@ -367,6 +391,19 @@ impl PcmResampler {
     #[must_use]
     pub fn is_bypass(&self) -> bool {
         matches!(self.stage, ResampleStage::Bypass)
+    }
+
+    /// Scale the conversion ratio by `relative` (1.0 = nominal; above 1.0 produces more
+    /// output frames per input frame, i.e. plays slightly slower). Ramped inside rubato so
+    /// a change is never audible as a step. A no-op in bypass mode.
+    pub fn set_rate_adjust(&mut self, relative: f64) -> Result<(), ResampleError> {
+        match &mut self.stage {
+            ResampleStage::Bypass => Ok(()),
+            ResampleStage::Active(active) => active
+                .engine
+                .set_resample_ratio_relative(relative, true)
+                .map_err(ResampleError::Process),
+        }
     }
 
     /// Resample one block of interleaved input. In bypass mode this is a true no-op:
@@ -459,6 +496,9 @@ pub struct ConversionStage {
     source_format: Option<(u32, u16)>,
     converter: Option<ChannelConverter>,
     resampler: Option<PcmResampler>,
+    /// When true the resampler never bypasses, so [`Self::set_rate_adjust`] always works.
+    adjustable: bool,
+    rate_adjust: f64,
 }
 
 impl ConversionStage {
@@ -469,6 +509,28 @@ impl ConversionStage {
             source_format: None,
             converter: None,
             resampler: None,
+            adjustable: false,
+            rate_adjust: 1.0,
+        }
+    }
+
+    /// A stage whose playback rate can be nudged for clock-drift correction. Costs one
+    /// resampler even when the source already matches the device rate.
+    #[must_use]
+    pub fn with_rate_adjust(device: OutputFormat) -> Self {
+        Self {
+            adjustable: true,
+            ..Self::new(device)
+        }
+    }
+
+    /// Apply a relative playback-rate adjustment (see [`PcmResampler::set_rate_adjust`]).
+    /// Remembered across format changes, so a rebuilt resampler keeps the correction.
+    pub fn set_rate_adjust(&mut self, relative: f64) -> Result<(), ResampleError> {
+        self.rate_adjust = relative;
+        match self.resampler.as_mut() {
+            Some(r) => r.set_rate_adjust(relative),
+            None => Ok(()),
         }
     }
 
@@ -495,7 +557,15 @@ impl ConversionStage {
         if changed {
             self.source_format = Some(format);
             self.converter = Some(ChannelConverter::new(source_channels, self.device.channels));
-            self.resampler = Some(PcmResampler::new(source_rate, self.device)?);
+            let mut resampler = if self.adjustable {
+                PcmResampler::new_adjustable(source_rate, self.device)?
+            } else {
+                PcmResampler::new(source_rate, self.device)?
+            };
+            if (self.rate_adjust - 1.0).abs() > f64::EPSILON {
+                resampler.set_rate_adjust(self.rate_adjust)?;
+            }
+            self.resampler = Some(resampler);
         }
         let converted = match self.converter.as_mut() {
             Some(c) => c.convert(samples).to_vec(),
@@ -553,6 +623,12 @@ impl BufferGate {
     #[must_use]
     pub fn state(&self) -> BufferState {
         self.state
+    }
+
+    /// Change the start (high) watermark. Clamped to stay strictly above the rebuffer
+    /// watermark so hysteresis is preserved.
+    pub fn set_start_frames(&mut self, start_frames: usize) {
+        self.start_frames = start_frames.max(self.rebuffer_frames + 1);
     }
 
     /// Feed the current ring occupancy (in frames). Returns `true` if the state changed
@@ -651,6 +727,9 @@ pub struct GatedConsumer {
     inner: RingConsumer,
     gate: BufferGate,
     state: Arc<BufferStateFlag>,
+    /// The start watermark, shared so another thread can raise it while playing (e.g.
+    /// after an underrun, to build a deeper cushion before resuming).
+    start_frames: Arc<AtomicUsize>,
 }
 
 impl GatedConsumer {
@@ -663,11 +742,26 @@ impl GatedConsumer {
     ) -> Self {
         let gate = BufferGate::new(start_frames, rebuffer_frames);
         state.set(gate.state());
-        Self { inner, gate, state }
+        Self {
+            inner,
+            gate,
+            state,
+            start_frames: Arc::new(AtomicUsize::new(start_frames)),
+        }
+    }
+
+    /// A handle for changing the start watermark from outside the callback. The callback
+    /// picks up a new value on its next pop; values at or below the rebuffer watermark are
+    /// clamped just above it.
+    #[must_use]
+    pub fn start_frames_handle(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.start_frames)
     }
 
     /// RT-safe. See the type-level doc comment.
     pub fn pop_into(&mut self, out: &mut [f32]) -> usize {
+        self.gate
+            .set_start_frames(self.start_frames.load(Ordering::Relaxed));
         let occupied = self.inner.occupied_frames();
         if self.gate.update(occupied) {
             self.state.set(self.gate.state());
@@ -684,6 +778,103 @@ impl GatedConsumer {
     #[must_use]
     pub fn capacity_frames(&self) -> usize {
         self.inner.capacity_frames()
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Clock-drift correction
+// ---------------------------------------------------------------------------------------
+
+/// Largest slowdown [`DriftController`] applies (0.2%, about 3.5 cents of pitch: below what
+/// listeners notice on music). Used to rebuild the cushion when the ring runs low.
+pub const MAX_DRIFT_SLOWDOWN: f64 = 0.002;
+/// Largest speed-up (0.1%). Only used when the ring is nearly full, so a source whose clock
+/// runs fast cannot slowly back the stream up behind the live edge.
+pub const MAX_DRIFT_SPEEDUP: f64 = 0.001;
+/// Exponential-smoothing weight per observation. Observations arrive once per decoded block
+/// (tens per second), so this smooths over roughly a second and ignores the sawtooth of
+/// individual callbacks draining the ring.
+const DRIFT_SMOOTHING: f64 = 0.02;
+/// Changes smaller than this are not worth re-programming the resampler for.
+const DRIFT_STEP: f64 = 0.000_05;
+
+/// Keeps ring occupancy near a target by nudging the playback rate a fraction of a percent.
+///
+/// The live source and the output device run on independent clocks, so with no correction
+/// the ring slowly drains (or fills) forever. It also gives the cushion a way to *grow* on a
+/// stream that only ever arrives in real time: below target, play very slightly slow until
+/// the backlog has built back up. Between the target and the high watermark the rate is
+/// left exactly nominal.
+///
+/// Pure arithmetic over occupancy readings, so it is unit-testable without a clock.
+#[derive(Debug, Clone)]
+pub struct DriftController {
+    target_frames: f64,
+    high_frames: f64,
+    capacity_frames: f64,
+    smoothed: Option<f64>,
+    applied: f64,
+}
+
+impl DriftController {
+    /// `target_frames` is the occupancy to rebuild towards; above `high_frames` the rate is
+    /// nudged faster. Both are clamped into `0..=capacity_frames` with target <= high.
+    #[must_use]
+    pub fn new(target_frames: usize, high_frames: usize, capacity_frames: usize) -> Self {
+        let capacity = capacity_frames.max(1) as f64;
+        let high = (high_frames as f64).clamp(1.0, capacity);
+        Self {
+            target_frames: (target_frames as f64).clamp(0.0, high),
+            high_frames: high,
+            capacity_frames: capacity,
+            smoothed: None,
+            applied: 1.0,
+        }
+    }
+
+    /// Move the target (e.g. after the start watermark was raised). Clamped like `new`.
+    pub fn set_target_frames(&mut self, target_frames: usize) {
+        self.target_frames = (target_frames as f64).clamp(0.0, self.high_frames);
+    }
+
+    #[must_use]
+    pub fn target_frames(&self) -> usize {
+        self.target_frames as usize
+    }
+
+    /// The ratio currently applied (1.0 = nominal).
+    #[must_use]
+    pub fn applied(&self) -> f64 {
+        self.applied
+    }
+
+    /// Feed one occupancy reading. Returns the new relative rate when it moved enough to be
+    /// worth applying, `None` otherwise.
+    pub fn observe(&mut self, occupied_frames: usize) -> Option<f64> {
+        let level = occupied_frames as f64;
+        let smoothed = match self.smoothed {
+            Some(previous) => previous + DRIFT_SMOOTHING * (level - previous),
+            None => level,
+        };
+        self.smoothed = Some(smoothed);
+
+        let wanted = if smoothed < self.target_frames && self.target_frames > 0.0 {
+            let deficit = (self.target_frames - smoothed) / self.target_frames;
+            1.0 + MAX_DRIFT_SLOWDOWN * deficit.clamp(0.0, 1.0)
+        } else if smoothed > self.high_frames && self.capacity_frames > self.high_frames {
+            let excess = (smoothed - self.high_frames) / (self.capacity_frames - self.high_frames);
+            1.0 - MAX_DRIFT_SPEEDUP * excess.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        let returning_to_nominal = wanted == 1.0 && self.applied != 1.0;
+        if returning_to_nominal || (wanted - self.applied).abs() >= DRIFT_STEP {
+            self.applied = wanted;
+            Some(wanted)
+        } else {
+            None
+        }
     }
 }
 
@@ -1325,5 +1516,105 @@ mod tests {
         tx.try_send(3).unwrap();
         assert_eq!(rx.try_recv(), Some(2));
         assert_eq!(rx.try_recv(), Some(3));
+    }
+
+    #[test]
+    fn drift_controller_slows_down_below_target_and_is_nominal_in_band() {
+        let mut drift = DriftController::new(5_000, 9_000, 10_000);
+        let rate = drift.observe(0).expect("an empty ring must slow playback");
+        assert!((rate - (1.0 + MAX_DRIFT_SLOWDOWN)).abs() < 1e-9);
+        // Settle well inside the band: the rate must return exactly to nominal.
+        let mut last = rate;
+        for _ in 0..2_000 {
+            if let Some(r) = drift.observe(7_000) {
+                last = r;
+            }
+        }
+        assert_eq!(last, 1.0);
+        assert_eq!(drift.applied(), 1.0);
+    }
+
+    #[test]
+    fn drift_controller_speeds_up_only_near_full_and_within_bounds() {
+        let mut drift = DriftController::new(5_000, 9_000, 10_000);
+        let rate = drift
+            .observe(10_000)
+            .expect("a full ring must speed playback up");
+        assert!((1.0 - MAX_DRIFT_SPEEDUP - 1e-12..1.0).contains(&rate));
+    }
+
+    #[test]
+    fn drift_controller_ignores_single_callback_sawtooth() {
+        let mut drift = DriftController::new(5_000, 9_000, 10_000);
+        assert_eq!(drift.observe(7_000), None);
+        // One momentary dip far below target must not swing the rate to the maximum.
+        let dipped = drift.observe(0).unwrap_or(1.0);
+        assert!(
+            dipped - 1.0 < MAX_DRIFT_SLOWDOWN / 10.0,
+            "rate jumped to {dipped}"
+        );
+    }
+
+    #[test]
+    fn adjustable_resampler_works_at_equal_rates_and_changes_output_length() {
+        let device = OutputFormat::new(48_000, 2);
+        let input = sine(440.0, 48_000, 48_000, 2);
+        let mut nominal = PcmResampler::new_adjustable(48_000, device).unwrap();
+        assert!(!nominal.is_bypass());
+        let nominal_frames = nominal.process(&input).unwrap().len() / 2;
+
+        let mut slowed = PcmResampler::new_adjustable(48_000, device).unwrap();
+        slowed.set_rate_adjust(1.002).unwrap();
+        // The ramp takes one chunk; feed a second's worth twice and measure the second.
+        let _ = slowed.process(&input).unwrap().len();
+        let slowed_frames = slowed.process(&input).unwrap().len() / 2;
+        assert!(
+            slowed_frames > nominal_frames + 48,
+            "a 0.2% slowdown should yield ~96 extra frames per second: {nominal_frames} vs {slowed_frames}"
+        );
+    }
+
+    #[test]
+    fn gated_consumer_start_threshold_can_be_raised_while_running() {
+        let format = OutputFormat::new(1_000, 1);
+        let (mut producer, consumer) = pcm_ring(format, 1_000);
+        let state = Arc::new(BufferStateFlag::default());
+        let mut gated = GatedConsumer::new(consumer, 100, 10, Arc::clone(&state));
+        gated.start_frames_handle().store(500, Ordering::Relaxed);
+        producer.push_frames(&vec![0.5; 200]);
+        let mut out = vec![0.0; 10];
+        assert_eq!(
+            gated.pop_into(&mut out),
+            0,
+            "the raised threshold must hold playback"
+        );
+        producer.push_frames(&vec![0.5; 300]);
+        assert_eq!(gated.pop_into(&mut out), 10);
+        assert_eq!(state.get(), BufferState::Playing);
+    }
+
+    #[test]
+    fn chunked_ring_io_wraps_around_without_losing_or_splitting_frames() {
+        let format = OutputFormat::new(48_000, 2);
+        let (mut producer, mut consumer) = pcm_ring(format, 7);
+        let mut next = 0.0f32;
+        let mut expected = 0.0f32;
+        let mut out = vec![0.0; 6];
+        for _ in 0..50 {
+            let block: Vec<f32> = (0..8)
+                .map(|_| {
+                    next += 1.0;
+                    next
+                })
+                .collect();
+            let written = producer.push_frames(&block);
+            next -= ((4 - written) * 2) as f32; // un-pushed tail is retried next round
+            let read = consumer.pop_into(&mut out);
+            for sample in &out[..read * 2] {
+                expected += 1.0;
+                assert_eq!(*sample, expected);
+            }
+            assert!(out[read * 2..].iter().all(|s| *s == 0.0));
+        }
     }
 }

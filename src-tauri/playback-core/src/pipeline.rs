@@ -32,6 +32,9 @@ pub enum SourceEvent {
 pub enum PipelineError {
     NoAudioTrack,
     Decode(String),
+    /// A long run of consecutive undecodable frames after audio had already decoded
+    /// fine in this session: almost certainly a damaged stream, which a reconnect can fix.
+    DecodeStalled(String),
     Demux(String),
     /// Samples arrived before any track configuration.
     SamplesBeforeTrack,
@@ -42,6 +45,12 @@ impl std::fmt::Display for PipelineError {
         match self {
             Self::NoAudioTrack => write!(f, "stream contains no supported audio track"),
             Self::Decode(e) => write!(f, "audio decode failed: {e}"),
+            Self::DecodeStalled(e) => {
+                write!(
+                    f,
+                    "audio stopped decoding after repeated corrupt frames: {e}"
+                )
+            }
             Self::Demux(e) => write!(f, "stream demux failed: {e}"),
             Self::SamplesBeforeTrack => {
                 write!(f, "stream sent audio before declaring its format")
@@ -51,6 +60,24 @@ impl std::fmt::Display for PipelineError {
 }
 
 impl std::error::Error for PipelineError {}
+
+impl PipelineError {
+    /// Whether reconnecting could plausibly fix this. Configuration errors (no usable
+    /// track, a codec that cannot be decoded at all) cannot; a stream that went corrupt
+    /// after playing fine can.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::DecodeStalled(_))
+    }
+}
+
+/// Consecutive undecodable frames tolerated before giving up: about two seconds of AAC.
+/// Live streams occasionally carry a damaged frame (upstream packet loss, a splice); other
+/// players drop it and carry on, and so does this.
+pub const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 100;
+/// After this many consecutive failures the decoder is reset, in case its internal state
+/// (rather than the input) is what went bad.
+const DECODER_RESET_AFTER_ERRORS: u32 = 8;
 
 /// Owns exactly one decoder for the session and turns `SourceEvent`s into PCM.
 ///
@@ -70,6 +97,10 @@ pub struct Pipeline {
     /// from `resets`: a format change here does not by itself imply a decoder reset, and a
     /// `SourceEvent::Discontinuity` does not by itself imply a format change.
     last_format: Option<(u32, u16)>,
+    consecutive_errors: u32,
+    skipped_frames: u64,
+    /// Whether any frame has decoded successfully this session, across decoder rebuilds.
+    decoded_any: bool,
 }
 
 impl Pipeline {
@@ -93,6 +124,12 @@ impl Pipeline {
     #[must_use]
     pub fn compressed_bytes(&self) -> u64 {
         self.compressed_bytes
+    }
+
+    /// Access units dropped because they could not be decoded.
+    #[must_use]
+    pub fn skipped_frames(&self) -> u64 {
+        self.skipped_frames
     }
 
     /// Decoded frames (per channel) so far.
@@ -120,6 +157,7 @@ impl Pipeline {
             SourceEvent::Track(spec) => {
                 let decoder = AudioTrackDecoder::new(&spec).map_err(PipelineError::Decode)?;
                 self.decoder = Some(decoder);
+                self.consecutive_errors = 0;
                 Ok(None)
             }
             SourceEvent::Access(sample) => {
@@ -128,7 +166,31 @@ impl Pipeline {
                     .as_mut()
                     .ok_or(PipelineError::SamplesBeforeTrack)?;
                 let len = sample.data.len() as u64;
-                let block = decoder.decode(&sample).map_err(PipelineError::Decode)?;
+                let block = match decoder.decode(&sample) {
+                    Ok(block) => block,
+                    Err(error) => {
+                        // Drop the frame rather than ending the session over it.
+                        self.skipped_frames += 1;
+                        self.consecutive_errors += 1;
+                        if self.consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                            return Err(if self.decoded_any {
+                                PipelineError::DecodeStalled(error)
+                            } else {
+                                // Never decoded anything: an unsupported stream, not damage.
+                                PipelineError::Decode(error)
+                            });
+                        }
+                        if self
+                            .consecutive_errors
+                            .is_multiple_of(DECODER_RESET_AFTER_ERRORS)
+                        {
+                            decoder.reset();
+                        }
+                        return Ok(None);
+                    }
+                };
+                self.consecutive_errors = 0;
+                self.decoded_any = true;
                 let format = (block.rate, block.channels as u16);
                 if self.last_format.is_some_and(|prev| prev != format) {
                     // A genuine format change: everything accumulated so far was counted

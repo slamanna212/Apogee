@@ -15,12 +15,16 @@
 //! completed requests can never reorder playback - the client only ever
 //! sees responses in the order it asked for them.
 //!
-//! # What this module does not do
+//! # Transient failures are absorbed here
 //!
-//! No retry/backoff policy and no state machine live here (that is
-//! milestone M3's controller, per the plan) - a single fetch failure simply
-//! surfaces as a `SourceError`. This driver is the cancellable building
-//! block the controller will retry on top of, not the retry policy itself.
+//! A live stream that drops one request must not drop the session: the audio
+//! already buffered downstream covers a short retry, while tearing the whole
+//! session down throws that buffer away. So a failed segment is retried in
+//! place a few times (see [`SEGMENT_RETRY_DELAYS`]) and, if it still cannot be
+//! fetched, skipped with a discontinuity rather than ending playback. A
+//! failed playlist reload is retried the same way. Only once those in-place
+//! retries are spent does an error surface as a `SourceError`, which the
+//! engine then answers with a reconnect.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -34,6 +38,33 @@ use url::Url;
 use crate::network::{cancellable_sleep, redact_text, NetworkError, NetworkService};
 
 use super::SourceError;
+
+/// Backoff before each in-place retry of a failed segment fetch. After the last one the
+/// segment is skipped.
+const SEGMENT_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(300),
+    Duration::from_millis(700),
+    Duration::from_millis(1_500),
+];
+/// Backoff before each in-place retry of a failed playlist reload. After the last one the
+/// error surfaces and the engine reconnects.
+const PLAYLIST_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1_000),
+    Duration::from_millis(2_000),
+    Duration::from_millis(4_000),
+];
+/// One MPEG-TS null packet (PID 0x1FFF). Handed to the client in place of a segment that
+/// could not be fetched: it carries no samples, so the client records the segment as
+/// delivered and moves on instead of re-requesting it out of order on the next reload.
+const NULL_TS_PACKET: [u8; 188] = {
+    let mut packet = [0xFFu8; 188];
+    packet[0] = 0x47;
+    packet[1] = 0x1F;
+    packet[2] = 0xFF;
+    packet[3] = 0x10;
+    packet
+};
 
 /// Drives one HLS media-playlist session end to end.
 pub struct HlsSource {
@@ -148,11 +179,30 @@ impl HlsSource {
                 let request_url = action
                     .playlist_request_url()
                     .expect("Action::FetchPlaylist always has a request URL");
-                match self
+                let mut fetched = self
                     .network
                     .fetch_hls_playlist(&request_url, &self.cancel)
-                    .await
-                {
+                    .await;
+                for (retry, delay) in PLAYLIST_RETRY_DELAYS.iter().enumerate() {
+                    match &fetched {
+                        Err(NetworkError::Cancelled) | Ok(_) => break,
+                        Err(error) => log::warn!(
+                            "HLS playlist reload failed ({}); retry {} of {} in {} ms",
+                            redact_text(&error.to_string()),
+                            retry + 1,
+                            PLAYLIST_RETRY_DELAYS.len(),
+                            delay.as_millis()
+                        ),
+                    }
+                    cancellable_sleep(*delay, &self.cancel)
+                        .await
+                        .map_err(SourceError::from)?;
+                    fetched = self
+                        .network
+                        .fetch_hls_playlist(&request_url, &self.cancel)
+                        .await;
+                }
+                match fetched {
                     Ok(body) => {
                         // A live origin can add `#EXT-X-KEY` to a reload
                         // that started out unencrypted - the *initial*
@@ -189,7 +239,31 @@ impl HlsSource {
                 let id = *id;
                 let url = url.clone();
                 let byte_range = *byte_range;
-                match self.network.fetch_hls_segment(&url, &self.cancel).await {
+                let mut fetched = self.network.fetch_hls_segment(&url, &self.cancel).await;
+                for (retry, delay) in SEGMENT_RETRY_DELAYS.iter().enumerate() {
+                    match &fetched {
+                        Err(NetworkError::Cancelled) | Ok(_) => break,
+                        // Gone from the origin (rolled out of the live window): retrying
+                        // cannot bring it back, so go straight to skipping it.
+                        Err(NetworkError::Status { status, .. })
+                            if matches!(status.as_u16(), 404 | 410) =>
+                        {
+                            break;
+                        }
+                        Err(error) => log::warn!(
+                            "HLS segment fetch failed ({}); retry {} of {} in {} ms",
+                            redact_text(&error.to_string()),
+                            retry + 1,
+                            SEGMENT_RETRY_DELAYS.len(),
+                            delay.as_millis()
+                        ),
+                    }
+                    cancellable_sleep(*delay, &self.cancel)
+                        .await
+                        .map_err(SourceError::from)?;
+                    fetched = self.network.fetch_hls_segment(&url, &self.cancel).await;
+                }
+                match fetched {
                     Ok(body) => {
                         let bytes = match byte_range {
                             Some((offset, length)) => {
@@ -203,6 +277,18 @@ impl HlsSource {
                     }
                     Err(NetworkError::Cancelled) => Err(SourceError::Cancelled),
                     Err(error) => {
+                        // Out of retries. Skip the segment: a short gap is far better than
+                        // ending the session and discarding everything already buffered.
+                        if self.client.on_resource(id, &NULL_TS_PACKET).is_ok() {
+                            log::warn!(
+                                "skipping HLS segment after {} failed retries: {}",
+                                SEGMENT_RETRY_DELAYS.len(),
+                                redact_text(&error.to_string())
+                            );
+                            self.pending.push_back(SourceEvent::Discontinuity);
+                            return Ok(());
+                        }
+                        // The client would not accept a stand-in (e.g. fMP4 segments).
                         self.client.on_error(Some(id));
                         Err(SourceError::from(error))
                     }

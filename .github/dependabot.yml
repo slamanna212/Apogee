@@ -6,6 +6,9 @@ version: 2
 # effect. Consequence of `target-branch`: security-update PRs still target the
 # default branch, and per-ecosystem options here no longer apply to them.
 updates:
+  # Dependabot has no separate "pnpm" ecosystem: "npm" covers pnpm, and it
+  # detects the package manager from pnpm-lock.yaml + package.json's
+  # "packageManager" field, updating pnpm-lock.yaml in its PRs.
   - package-ecosystem: "npm"
     directory: "/"
     target-branch: "dev"
@@ -14,8 +17,12 @@ updates:
       day: "monday"
     versioning-strategy: increase
     open-pull-requests-limit: 10
+    # Matches pnpm's minimumReleaseAge (7 days, pnpm-workspace.yaml): without
+    # it Dependabot would propose versions that pnpm then refuses to install.
+    cooldown:
+      default-days: 7
     commit-message:
-      prefix: "npm"
+      prefix: "pnpm"
     ignore:
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]

@@ -54,7 +54,7 @@ fi
 sign() {
   local path="$1"
   echo "finalize-and-sign-linux-bundles: signing $(basename "$path")"
-  (cd "$REPO_ROOT" && npx tauri signer sign "$path")
+  (cd "$REPO_ROOT" && pnpm exec tauri signer sign "$path")
   [ -f "${path}.sig" ] || {
     echo "finalize-and-sign-linux-bundles: signing $path did not produce ${path}.sig" >&2
     exit 1
