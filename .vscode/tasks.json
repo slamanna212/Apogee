@@ -2,9 +2,9 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "setup: install npm dependencies",
+      "label": "setup: install pnpm dependencies",
       "type": "shell",
-      "command": "npm install",
+      "command": "pnpm install",
       "problemMatcher": []
     },
     {
@@ -26,7 +26,7 @@
       "label": "Setup Project (fresh clone)",
       "dependsOrder": "sequence",
       "dependsOn": [
-        "setup: install npm dependencies",
+        "setup: install pnpm dependencies",
         "setup: fetch cargo dependencies (src-tauri)",
         "setup: verify ALSA development headers are installed"
       ],
@@ -35,7 +35,7 @@
     {
       "label": "dev",
       "type": "shell",
-      "command": "npm run tauri dev",
+      "command": "pnpm tauri dev",
       "group": {
         "kind": "build",
         "isDefault": true
@@ -45,21 +45,21 @@
     {
       "label": "build (current OS)",
       "type": "shell",
-      "command": "npm run tauri build",
+      "command": "pnpm tauri build",
       "group": "build",
       "problemMatcher": []
     },
     {
       "label": "lint",
       "type": "shell",
-      "command": "npm run lint",
+      "command": "pnpm lint",
       "group": "test",
       "problemMatcher": []
     },
     {
       "label": "typecheck",
       "type": "shell",
-      "command": "npx tsc --noEmit",
+      "command": "pnpm exec tsc --noEmit",
       "group": "test",
       "problemMatcher": [
         "$tsc"

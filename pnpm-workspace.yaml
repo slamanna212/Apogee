@@ -1,0 +1,10 @@
+# pnpm settings for this single-package repo (no workspace packages).
+
+# Refuse to install with a Node version outside package.json "engines".
+engineStrict: true
+
+# Supply-chain cooldown: never resolve a package version published less than
+# 7 days ago (value is in minutes). Dependabot's `cooldown` in
+# .github/dependabot.yml matches this so its PRs don't propose versions pnpm
+# would refuse.
+minimumReleaseAge: 10080

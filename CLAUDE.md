@@ -8,12 +8,14 @@ Apogee is a Tauri (Rust + React/TypeScript) desktop app that acts as a radio tun
 
 ## Commands
 
-- `npm run dev` — Vite dev server only (frontend, no Tauri shell)
-- `npm run tauri dev` — full app in dev mode (spawns Tauri, which runs `npm run dev` for the frontend)
-- `npm run build` — typecheck (`tsc -b`) + Vite production build of the frontend
-- `npm run tauri build` — full native app bundle
-- `npm run lint` — oxlint over the frontend
-- `npm test` — vitest run over the frontend (`src/**/*.test.ts`, colocated with the code under test)
+The package manager is **pnpm** (version pinned by `packageManager` in `package.json`; use Corepack or a matching global pnpm). `pnpm-workspace.yaml` holds its settings: `engineStrict` (Node 24 only, per `engines`) and a 7-day `minimumReleaseAge`, so a freshly published dependency version will not resolve until it has aged a week. Dependabot's `cooldown` mirrors that.
+
+- `pnpm dev` — Vite dev server only (frontend, no Tauri shell)
+- `pnpm tauri dev` — full app in dev mode (spawns Tauri, which runs `pnpm dev` for the frontend)
+- `pnpm build` — typecheck (`tsc -b`) + Vite production build of the frontend
+- `pnpm tauri build` — full native app bundle
+- `pnpm lint` — oxlint over the frontend
+- `pnpm test` — vitest run over the frontend (`src/**/*.test.ts`, colocated with the code under test)
 - `cargo build` / `cargo check` (run from `src-tauri/`) — build/check the Rust backend directly
 - `cargo test --workspace` (run from `src-tauri/`) — Rust tests across the app and `playback-core`
 
