@@ -329,6 +329,13 @@ impl Controller {
 
     /// Chooses the extension for the attempt after a failure: stick with a proven one until
     /// it has failed [`PROVEN_EXTENSION_MAX_FAILURES`] times running, otherwise alternate.
+    ///
+    /// The one exception is the very first retry of a fresh `.ts` start, which stays on
+    /// `.ts`. A cold channel behind a restreaming proxy can take most of the connect
+    /// timeout to spin its upstream up (up to ~19 s measured against Dispatcharr); by the
+    /// retry the upstream is warm and `.ts` answers in milliseconds. Alternating there
+    /// instead would hand the station to HLS - slower to start - and `on_audible` would
+    /// then pin it for every later play.
     fn choose_retry_extension(&mut self) -> &'static str {
         let extension = match self.proven_extension {
             Some(proven) if self.failures_since_audible < PROVEN_EXTENSION_MAX_FAILURES => proven,
@@ -336,6 +343,7 @@ impl Controller {
                 self.proven_extension = None;
                 other_extension(proven)
             }
+            None if self.attempt == 1 && self.current_extension == ".ts" => ".ts",
             None => other_extension(self.current_extension),
         };
         self.current_extension = extension;

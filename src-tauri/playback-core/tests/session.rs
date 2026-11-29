@@ -395,10 +395,41 @@ fn a_fast_failing_endpoint_is_not_hammered() {
 }
 
 #[test]
+fn a_failed_first_ts_attempt_is_retried_on_ts_before_alternating() {
+    // A cold channel behind a restreaming proxy can spend most of the first attempt
+    // spinning its upstream up. The retry must not hand the station to HLS for that.
+    let mut c = Controller::new();
+    let generation = c.play("s", 0);
+    assert_eq!(c.next_extension(), ".ts");
+    let mut sequence = Vec::new();
+    for now in [10u64, 20, 30, 40] {
+        match c.on_error(generation, ErrorClass::Transient, "timeout", now) {
+            Some(Next::Retry { extension, .. }) => sequence.push(extension),
+            other => panic!("expected a retry, got {other:?}"),
+        }
+    }
+    assert_eq!(sequence, [".ts", ".m3u8", ".ts", ".m3u8"]);
+
+    // A station started on a preferred .m3u8 alternates as before.
+    let generation = c.play("s", 100);
+    c.prefer_extension(".m3u8");
+    c.on_error(generation, ErrorClass::Transient, "x", 110);
+    assert_eq!(
+        c.on_error(generation, ErrorClass::Transient, "x", 120),
+        Some(Next::Retry {
+            attempt: 2,
+            delay_ms: apogee_playback_core::session::retry_delay_ms(2),
+            extension: ".ts"
+        })
+    );
+}
+
+#[test]
 fn reconnects_after_playback_reuse_the_extension_that_worked() {
     let mut c = Controller::new();
     let generation = c.play("s", 0);
-    // Attempt 0 (.ts) fails; attempt 1 (.m3u8) is the one that plays.
+    // Attempts 0 and 1 (.ts) fail; attempt 2 (.m3u8) is the one that plays.
+    c.on_error(generation, ErrorClass::Transient, "boom", 5);
     let Some(Next::Retry { extension, .. }) =
         c.on_error(generation, ErrorClass::Transient, "boom", 10)
     else {
@@ -431,6 +462,7 @@ fn reconnects_after_playback_reuse_the_extension_that_worked() {
 fn a_proven_extension_that_keeps_failing_is_unpinned() {
     let mut c = Controller::new();
     let generation = c.play("s", 0);
+    c.on_error(generation, ErrorClass::Transient, "boom", 5);
     c.on_error(generation, ErrorClass::Transient, "boom", 10);
     c.on_audible(generation, 20); // .m3u8 proven
 

@@ -896,8 +896,8 @@ mod tests {
              scheduled retry - this must now schedule one",
         );
         assert!(
-            url.ends_with(".m3u8"),
-            "the next attempt should alternate the extension: {url}"
+            url.ends_with(".ts"),
+            "the first retry of a fresh .ts start stays on .ts: {url}"
         );
     }
 
@@ -1011,10 +1011,12 @@ mod tests {
     #[test]
     fn a_station_restarts_on_the_extension_it_was_proven_to_play_on() {
         let (mut inner, generation) = fresh_inner();
-        // .ts fails, .m3u8 plays.
-        inner
-            .controller
-            .on_error(generation, ErrorClass::Transient, "x".to_string(), now_ms());
+        // .ts fails twice, .m3u8 plays.
+        for _ in 0..2 {
+            inner
+                .controller
+                .on_error(generation, ErrorClass::Transient, "x".to_string(), now_ms());
+        }
         inner.controller.on_audible(generation, now_ms());
         inner.sync_known_extension();
 

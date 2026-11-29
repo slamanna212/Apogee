@@ -78,6 +78,8 @@ const RECONNECT_BUDGET_RESET: Duration = Duration::from_secs(30);
 const ADAPTIVE_START_STEP_MS: u64 = 1_000;
 /// Upper bound for the grown startup threshold, so resuming never takes unreasonably long.
 const MAX_ADAPTIVE_START_MS: u64 = 6_000;
+/// Smallest bitrate change, in kbps, reported to the UI. See [`bitrate_changed`].
+const BITRATE_REPORT_STEP_KBPS: u32 = 4;
 /// Minimum interval between "dropped undecodable frames" warnings.
 const SKIPPED_FRAME_LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// How long playback may sit starved - buffering after having played, with no audio
@@ -941,13 +943,24 @@ fn decode_loop(
         }
 
         let bitrate = pipeline.bitrate_kbps(block.rate);
-        if bitrate != last_bitrate {
+        if bitrate_changed(last_bitrate, bitrate) {
             last_bitrate = bitrate;
             sink.emit(EngineEvent::Bitrate {
                 generation,
                 kbps: bitrate,
             });
         }
+    }
+}
+
+/// Whether a new bitrate reading is worth reporting. The reading is a running average
+/// that hovers across a rounding boundary (259/260/261 kbps on a 256 kbps stream), and
+/// every report becomes a controller snapshot sent to the UI, so changes smaller than
+/// [`BITRATE_REPORT_STEP_KBPS`] are ignored.
+fn bitrate_changed(reported: Option<u32>, current: Option<u32>) -> bool {
+    match (reported, current) {
+        (Some(reported), Some(current)) => reported.abs_diff(current) >= BITRATE_REPORT_STEP_KBPS,
+        (reported, current) => reported != current,
     }
 }
 
@@ -1188,6 +1201,17 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn bitrate_jitter_around_a_rounding_boundary_is_not_reported() {
+        assert!(bitrate_changed(None, Some(260)));
+        assert!(!bitrate_changed(Some(260), Some(261)));
+        assert!(!bitrate_changed(Some(260), Some(257)));
+        assert!(bitrate_changed(Some(260), Some(256)));
+        assert!(bitrate_changed(Some(128), Some(256)));
+        assert!(bitrate_changed(Some(260), None));
+        assert!(!bitrate_changed(None, None));
+    }
 
     #[derive(Default)]
     struct Recorder {

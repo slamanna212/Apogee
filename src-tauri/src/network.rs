@@ -454,8 +454,8 @@ pub struct NetworkServiceConfig {
     /// Once data is flowing, the stall timeout becomes twice the longest wait the
     /// server has actually shown on this connection, never below this floor and never
     /// above `continuous_ts_stall_timeout`. A live stream that delivers steadily is then
-    /// declared stalled after a few seconds - well inside the decoded cushion, so the
-    /// in-session reconnect runs while buffered audio still covers it - while a server
+    /// declared stalled at the floor - inside the decoded cushion, so the in-session
+    /// reconnect runs while buffered audio still covers it - while a server
     /// that legitimately pushes audio in segment-sized bursts keeps the full tolerance.
     pub continuous_ts_streaming_stall_floor: Duration,
     /// How long data must have been flowing before the adaptive timeout replaces the full
@@ -485,9 +485,17 @@ impl Default for NetworkServiceConfig {
             // connect-to-play default.
             continuous_ts_connect_timeout: Duration::from_secs(20),
             continuous_ts_response_timeout: Duration::from_secs(20),
-            continuous_ts_stall_timeout: Duration::from_secs(15),
-            continuous_ts_streaming_stall_floor: Duration::from_secs(5),
-            continuous_ts_stall_learning_period: Duration::from_secs(20),
+            // Sized from a live Dispatcharr soak (2026-11): it forwards TS in bursts
+            // about 9.5 s apart, with occasional silent gaps of ~17 s when an upstream
+            // segment is late. Reads during the first tens of seconds are mostly served
+            // from the socket backlog (the decoder is applying backpressure), so a short
+            // learning period sees only small waits and learns a timeout - the old 5 s
+            // floor - that the next real gap trips. Each false stall forces a reconnect
+            // and a discontinuity, so the floor sits above the burst cadence and the
+            // learning period spans several bursts.
+            continuous_ts_stall_timeout: Duration::from_secs(20),
+            continuous_ts_streaming_stall_floor: Duration::from_secs(10),
+            continuous_ts_stall_learning_period: Duration::from_secs(60),
             hls_playlist_timeout: Duration::from_secs(10),
             hls_playlist_max_body_bytes: 512 * 1024,
             hls_segment_timeout: Duration::from_secs(20),
