@@ -17,6 +17,22 @@ interface WaveformProps {
   tint?: [string, string];
 }
 
+function geometry(size: 'md' | 'sm') {
+  return {
+    barWidth: size === 'sm' ? 2.5 : 3,
+    gap: size === 'sm' ? 2 : 3,
+    height: size === 'sm' ? 18 : 28,
+  };
+}
+
+/** A bar's CSS height for a 0..1 scale, snapped to whole device pixels so neither edge
+ *  lands on a fractional pixel at 125%/150% display scaling. */
+function barHeightPx(scale: number, height: number): string {
+  const dpr = window.devicePixelRatio || 1;
+  const devicePx = Math.max(1, Math.round(Math.max(0, Math.min(1, scale)) * height * dpr));
+  return `${devicePx / dpr}px`;
+}
+
 function barColor(tint: [string, string] | undefined, i: number, bands: number): string {
   if (!tint) return 'var(--app-accent2)';
   const t = bands > 1 ? i / (bands - 1) : 0;
@@ -33,6 +49,10 @@ function barColor(tint: [string, string] | undefined, i: number, bands: number):
  * because mpv's af-metadata mechanism was tested and proven unable to expose
  * more than one overall level (ffmpeg's amix/merge filters drop per-branch
  * metadata). That capture path is gone, along with its permission requirements.
+ *
+ * Bars are sized with `height`, not `transform: scaleY()`. A scaled bar becomes its own
+ * compositor layer rasterised at full height, and at fractional display scaling WebView2
+ * left a thin full-height sliver at a layer edge (a line at the visualizer's left edge).
  *
  * Measured differences are expanded for readability at this small size. While
  * waiting for levels during playback, a breathing animation fills the gap.
@@ -63,9 +83,10 @@ export function Waveform({ active, bands = 8, size = 'md', tint }: WaveformProps
     // While stopped there's nothing to animate - park every bar at BASELINE
     // once and don't schedule a permanent 60fps rAF loop over silence. The
     // effect re-runs when `active` flips, restarting the loop on playback.
+    const { height } = geometry(size);
     if (!active) {
       barRefs.current.forEach((el) => {
-        if (el) el.style.transform = `scaleY(${BASELINE})`;
+        if (el) el.style.height = barHeightPx(BASELINE, height);
       });
       return;
     }
@@ -101,7 +122,7 @@ export function Waveform({ active, bands = 8, size = 'md', tint }: WaveformProps
         // consistent across refresh rates without a continually retargeted CSS transition.
         const tau = amplitude > displayed[i] ? 0.025 : 0.12;
         displayed[i] += (amplitude - displayed[i]) * (1 - Math.exp(-elapsed / tau));
-        el.style.transform = `scaleY(${BASELINE + displayed[i] * (1 - BASELINE)})`;
+        el.style.height = barHeightPx(BASELINE + displayed[i] * (1 - BASELINE), height);
       });
 
       if (now - lastDiagnostic >= 5000 && useSettingsStore.getState().settings.verboseLogging) {
@@ -111,8 +132,7 @@ export function Waveform({ active, bands = 8, size = 'md', tint }: WaveformProps
         void logDebug(`spectrum display: ${JSON.stringify({
           size, bands, fresh: hasFreshLevels, levels: realLevels, targets,
           bars: barRefs.current.map((el) => el ? {
-            transform: el.style.transform,
-            computedTransform: getComputedStyle(el).transform,
+            height: el.style.height,
             layoutHeight: el.offsetHeight,
             renderedHeight: el.getBoundingClientRect().height,
           } : null),
@@ -125,11 +145,9 @@ export function Waveform({ active, bands = 8, size = 'md', tint }: WaveformProps
     return () => cancelAnimationFrame(raf);
   }, [active, bands, size]);
 
-  const barWidth = size === 'sm' ? 2.5 : 3;
-  const gap = size === 'sm' ? 2 : 3;
-  const height = size === 'sm' ? 18 : 28;
-  // Leave room around the transformed bars so edge pixels do not sit on the
-  // visualizer's raster boundary in WebView2, including at fractional DPI.
+  const { barWidth, gap, height } = geometry(size);
+  // Leave room around the bars so edge pixels do not sit on the visualizer's raster
+  // boundary in WebView2, including at fractional DPI.
   const edgeInset = 2;
 
   return (
@@ -154,11 +172,9 @@ export function Waveform({ active, bands = 8, size = 'md', tint }: WaveformProps
           style={{
             width: barWidth,
             flex: 'none',
-            height: '100%',
+            height: barHeightPx(BASELINE, height),
             borderRadius: barWidth,
             background: barColor(tint, i, bands),
-            transformOrigin: 'center',
-            transform: `scaleY(${BASELINE})`,
           }}
         />
       ))}

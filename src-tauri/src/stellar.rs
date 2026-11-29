@@ -20,7 +20,7 @@ const HISTORY_BASE: &str = "https://api.stellartunerlog.com/v1/history/";
 /// to fixed strings rather than formatted from the transport error.
 fn describe(endpoint: &str, error: &NetworkError) -> String {
     match error {
-        NetworkError::Status { status, detail } => match detail {
+        NetworkError::Status { status, detail, .. } => match detail {
             Some(detail) => format!(
                 "StellarTunerLog {endpoint} failed: {detail} (HTTP {})",
                 status.as_u16()
@@ -185,6 +185,7 @@ mod tests {
         let error = NetworkError::Status {
             status: reqwest::StatusCode::UNAUTHORIZED,
             detail: None,
+            retry_after: None,
         };
         assert_eq!(
             describe("/history", &error),

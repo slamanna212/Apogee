@@ -12,7 +12,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 use apogee_playback_core::dsp::{ControlUpdate, Equalizer};
-use apogee_playback_core::output::{ControlConsumer, GatedConsumer, OutputFormat, RingProducer};
+use apogee_playback_core::output::{
+    BufferState, ControlConsumer, GatedConsumer, OutputFormat, RingProducer,
+};
 use cpal::traits::{DeviceTrait, StreamTrait};
 
 use super::device::{resolve, DeviceDescriptor, DeviceError, DeviceRequest};
@@ -25,7 +27,9 @@ use super::device::{resolve, DeviceDescriptor, DeviceError, DeviceRequest};
 pub struct OutputStats {
     /// Frames actually carrying decoded audio.
     pub frames_played: AtomicU64,
-    /// Frames the callback had to fill with silence because the ring was dry.
+    /// Frames the callback had to fill with silence because the ring ran dry *while
+    /// playing*. The gate's deliberate silence while (re)buffering is not an underrun and
+    /// is not counted here; that state is reported through the buffer-state flag.
     pub frames_underrun: AtomicU64,
     /// Set once the callback has consumed at least one real frame. This, not a successful
     /// HTTP response, is what confirms playback.
@@ -273,16 +277,55 @@ fn build_stream(
     let error_stats = Arc::clone(stats);
     let on_error = move |e: cpal::Error| {
         // Not the callback: logging here is safe.
-        error_stats.output_failed.store(true, Ordering::Relaxed);
-        log::warn!("audio output stream error: {e}");
+        if is_fatal_stream_error(e.kind()) {
+            error_stats.output_failed.store(true, Ordering::Relaxed);
+            log::warn!("audio output stream failed: {e}");
+        } else {
+            log::debug!("audio output stream notice (stream continues): {e}");
+        }
     };
 
+    // cpal 0.18's default config ranks F32 > F64 > descending integer widths and can
+    // return I32/I24 on high-precision hardware, so every format it can hand back for a
+    // default config is accepted rather than failing the session.
     match sample_format {
         cpal::SampleFormat::F32 => build_typed::<f32>(device, config, pipeline, stats, on_error),
+        cpal::SampleFormat::F64 => build_typed::<f64>(device, config, pipeline, stats, on_error),
+        cpal::SampleFormat::I32 => build_typed::<i32>(device, config, pipeline, stats, on_error),
+        cpal::SampleFormat::I24 => {
+            build_typed::<cpal::I24>(device, config, pipeline, stats, on_error)
+        }
         cpal::SampleFormat::I16 => build_typed::<i16>(device, config, pipeline, stats, on_error),
+        cpal::SampleFormat::I8 => build_typed::<i8>(device, config, pipeline, stats, on_error),
+        cpal::SampleFormat::U32 => build_typed::<u32>(device, config, pipeline, stats, on_error),
+        cpal::SampleFormat::U24 => {
+            build_typed::<cpal::U24>(device, config, pipeline, stats, on_error)
+        }
         cpal::SampleFormat::U16 => build_typed::<u16>(device, config, pipeline, stats, on_error),
+        cpal::SampleFormat::U8 => build_typed::<u8>(device, config, pipeline, stats, on_error),
+        cpal::SampleFormat::I64 => build_typed::<i64>(device, config, pipeline, stats, on_error),
+        cpal::SampleFormat::U64 => build_typed::<u64>(device, config, pipeline, stats, on_error),
         other => Err(format!("unsupported output sample format: {other:?}")),
     }
+}
+
+/// Whether a stream error means the stream is dead and must be rebuilt.
+///
+/// cpal reports several *non-fatal* conditions through the same error callback, and
+/// treating them as failures tore down the whole session (discarding the buffer and
+/// reconnecting to the provider) over something the backend had already handled:
+/// - `Xrun`: a glitch the backend recovers from by itself (ALSA re-prepares the PCM; WASAPI
+///   and CoreAudio keep running);
+/// - `DeviceChanged`: CoreAudio's default-output stream has already been rerouted;
+/// - `RealtimeDenied`: audio still plays, just without elevated scheduling.
+///
+/// Anything else is taken as fatal, matching cpal's own guidance that unclassified errors
+/// should be treated as permanent.
+fn is_fatal_stream_error(kind: cpal::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
+    )
 }
 
 /// Builds the stream for one concrete sample type.
@@ -331,6 +374,7 @@ where
                 }
                 let buffer = &mut scratch[..wanted];
                 let real_frames = pipeline.ring.pop_into(buffer);
+                let gated_silence = pipeline.ring.state() == BufferState::Buffering;
                 let total_frames = wanted / channels;
 
                 // Coefficients were prepared off-callback. Applying an update and processing
@@ -364,7 +408,7 @@ where
                         .fetch_add(real_frames as u64, Ordering::Relaxed);
                     callback_stats.started.store(true, Ordering::Relaxed);
                 }
-                if real_frames < total_frames {
+                if real_frames < total_frames && !gated_silence {
                     callback_stats
                         .frames_underrun
                         .fetch_add((total_frames - real_frames) as u64, Ordering::Relaxed);
@@ -501,14 +545,14 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_ring_underruns_into_silence_rather_than_failing() {
+    fn an_empty_ring_plays_gated_silence_rather_than_failing() {
         let Some(request) = quiet_request() else {
             eprintln!("skipping: no silent output device available on this machine");
             return;
         };
 
         let format = OutputFormat::new(48_000, 2);
-        // Never fed: every callback must underrun cleanly.
+        // Never fed: the gate never leaves Buffering, so every callback is clean silence.
         let (_producer, consumer) = pcm_ring(format, format.frames_for_millis(500));
         let output = start_test_output(&request, consumer);
 
@@ -519,9 +563,12 @@ mod tests {
             "starvation must not be reported as an output failure"
         );
         assert_eq!(played, 0, "nothing was queued, so nothing can have played");
-        assert!(
-            underrun > 0,
-            "a dry ring should be reported as underrun, got {underrun}"
+        // Deliberate buffering silence is not an underrun: only a ring that runs dry
+        // while playing is. Counting it used to inflate the stat and flood the frontend
+        // with an event per decoded block during every startup.
+        assert_eq!(
+            underrun, 0,
+            "gated buffering silence must not count as underrun, got {underrun}"
         );
     }
 

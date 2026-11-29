@@ -24,6 +24,8 @@ pub mod audio_out;
 pub mod commands;
 pub mod device;
 pub mod engine;
+#[cfg(test)]
+mod live_probe;
 pub mod source;
 
 // Not consumed by anything until M3's controller exists; see the module

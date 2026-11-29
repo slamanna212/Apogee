@@ -7,6 +7,7 @@
 //! Commands are typed rather than arbitrary property strings, so the frontend can no longer
 //! reach into player internals the way it did with MPV's property protocol.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use apogee_playback_core::session::{Controller, ErrorClass, Generation, Next, Snapshot};
@@ -71,9 +72,41 @@ struct Inner {
     request: Option<StationRequest>,
     attempt_serial: u64,
     active_attempt: Option<u64>,
+    /// The URL extension last proven to play, per station, for the life of the process.
+    /// Lets a replay (or the restart a device switch causes) start on the extension that
+    /// works instead of rediscovering it through a failed attempt, which can cost up to the
+    /// full connect timeout. Dropped as soon as the controller stops trusting it.
+    known_extensions: HashMap<String, &'static str>,
 }
 
 impl Inner {
+    /// Starts a new session for `request` and returns its generation and first URL,
+    /// preferring the extension already known to work for this station.
+    fn start_station(&mut self, request: &StationRequest) -> (Generation, String) {
+        let generation = self.controller.play(request.station_id.clone(), now_ms());
+        if let Some(extension) = self.known_extensions.get(&request.station_id) {
+            self.controller.prefer_extension(extension);
+        }
+        let url = request.url_for(self.controller.next_extension());
+        (generation, url)
+    }
+
+    /// Mirrors the controller's proven extension for the current station into
+    /// `known_extensions`: recorded when proven, forgotten when unpinned after failures.
+    fn sync_known_extension(&mut self) {
+        let Some(station) = self.request.as_ref().map(|r| r.station_id.clone()) else {
+            return;
+        };
+        match self.controller.proven_extension() {
+            Some(extension) => {
+                self.known_extensions.insert(station, extension);
+            }
+            None => {
+                self.known_extensions.remove(&station);
+            }
+        }
+    }
+
     fn begin_attempt(&mut self) -> u64 {
         self.attempt_serial = self.attempt_serial.wrapping_add(1);
         self.active_attempt = Some(self.attempt_serial);
@@ -102,6 +135,7 @@ impl PlayerState {
                 request: None,
                 attempt_serial: 0,
                 active_attempt: None,
+                known_extensions: HashMap::new(),
             }),
             network: NetworkService::new().map_err(|e| e.to_string())?,
         })
@@ -140,6 +174,7 @@ impl EventSink for TauriSink {
                 }
                 EngineEvent::Playing { generation } => {
                     inner.controller.on_audible(generation, now_ms());
+                    inner.sync_known_extension();
                 }
                 EngineEvent::Format {
                     generation,
@@ -157,17 +192,23 @@ impl EventSink for TauriSink {
                     let _ = self.app.emit("waveform-levels", levels);
                     return;
                 }
-                EngineEvent::Underrun { .. } => {
-                    // Observability only; the ring already emitted silence. Not a state change.
+                EngineEvent::Underrun { frames, .. } => {
+                    // Observability only; the ring already emitted silence. Not a state
+                    // change, so no snapshot: publishing one here sent the frontend an
+                    // unchanged snapshot for every decoded block.
+                    log::debug!("audio output underran by {frames} frame(s)");
+                    return;
                 }
                 EngineEvent::Failed {
                     generation,
                     class,
                     message,
+                    retry_after_ms,
                 } => {
                     let next = inner
                         .controller
                         .on_error(generation, class, message, now_ms());
+                    inner.sync_known_extension();
                     if let (
                         Some(Next::Retry {
                             extension,
@@ -179,6 +220,8 @@ impl EventSink for TauriSink {
                     {
                         // The controller decides the delay: it backs off so a
                         // fast-failing endpoint is not hammered across the connect budget.
+                        // A server-requested `Retry-After` can only lengthen it.
+                        let delay_ms = delay_ms.max(retry_after_ms.unwrap_or(0));
                         retry = Some((generation, request.url_for(extension), delay_ms));
                     }
                 }
@@ -218,6 +261,60 @@ fn now_ms() -> u64 {
     epoch.elapsed().as_millis() as u64
 }
 
+/// Drops `value` on the blocking pool and waits for it. Tearing a [`Session`] down joins
+/// its decode, spectrum and audio-output threads, which must not stall an async runtime
+/// worker. Awaited (not detached) where ordering matters: the provider limits concurrent
+/// connections, so the old session must be gone before the next one connects.
+async fn drop_off_runtime<T: Send + 'static>(value: T) {
+    if let Err(error) = tauri::async_runtime::spawn_blocking(move || drop(value)).await {
+        log::warn!("playback teardown task failed: {error}");
+    }
+}
+
+/// [`start_session`] on the blocking pool: opening the audio device (a server round trip on
+/// PulseAudio, a driver call elsewhere) and waiting for the output thread to report
+/// readiness are blocking operations.
+async fn start_session_off_runtime(
+    generation: Generation,
+    url: String,
+    device: DeviceRequest,
+    settings: AudioSettings,
+    network: NetworkService,
+    sink: Arc<dyn EventSink>,
+) -> Result<Session, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        start_session(generation, url, &device, settings, network, sink)
+    })
+    .await
+    .map_err(|error| format!("playback start task failed: {error}"))?
+}
+
+/// Installs a freshly started session if its attempt is still current; otherwise tears it
+/// straight back down (off the runtime, and outside the lock).
+async fn install_session(
+    state: &PlayerState,
+    generation: Generation,
+    attempt: u64,
+    session: Session,
+) -> Snapshot {
+    let (snapshot, rejected) = {
+        let mut inner = state.inner.lock().expect("player state poisoned");
+        if inner.accepts_attempt(generation, attempt) {
+            // Track the device actually opened, which may differ from the one requested
+            // when a saved device has disappeared.
+            inner.controller.set_device(session.device_name());
+            inner.session = Some(session);
+            (inner.controller.snapshot(), None)
+        } else {
+            (inner.controller.snapshot(), Some(session))
+        }
+    };
+    if let Some(session) = rejected {
+        drop_off_runtime(session).await;
+    }
+    snapshot
+}
+
 /// Restarts a failed attempt after the retry delay, if the session is still current.
 fn schedule_retry(
     app: AppHandle,
@@ -250,19 +347,15 @@ fn schedule_retry(
                 attempt,
             )
         };
-        drop(previous);
+        drop_off_runtime(previous).await;
 
         let sink = Arc::new(TauriSink {
             app: app.clone(),
             attempt,
         }) as Arc<dyn EventSink>;
-        match start_session(generation, url, &device, settings, network, sink) {
+        match start_session_off_runtime(generation, url, device, settings, network, sink).await {
             Ok(session) => {
-                let mut inner = state.inner.lock().expect("player state poisoned");
-                if inner.accepts_attempt(generation, attempt) {
-                    inner.controller.set_device(session.device_name());
-                    inner.session = Some(session);
-                } // else: `session` drops here, tearing straight back down.
+                install_session(&state, generation, attempt, session).await;
             }
             Err(e) => {
                 // Previously just logged and abandoned: the controller was left in
@@ -344,9 +437,8 @@ pub async fn player_play(
     let (previous, generation, attempt, url, settings, device, network, snapshot) = {
         let mut inner = state.inner.lock().map_err(|_| "player state poisoned")?;
         let previous = inner.session.take();
-        let generation = inner.controller.play(request.station_id.clone(), now_ms());
+        let (generation, url) = inner.start_station(&request);
         let attempt = inner.begin_attempt();
-        let url = request.url_for(Controller::extension_for_attempt(0));
         inner.request = Some(request);
         (
             previous,
@@ -359,21 +451,15 @@ pub async fn player_play(
             inner.controller.snapshot(),
         )
     };
-    drop(previous);
+    drop_off_runtime(previous).await;
 
     let sink = Arc::new(TauriSink {
         app: app.clone(),
         attempt,
     }) as Arc<dyn EventSink>;
-    match start_session(generation, url, &device, settings, network, sink) {
+    match start_session_off_runtime(generation, url, device, settings, network, sink).await {
         Ok(session) => {
-            let mut inner = state.inner.lock().map_err(|_| "player state poisoned")?;
-            if inner.accepts_attempt(generation, attempt) {
-                // Track the device actually opened, which may differ from the one
-                // requested when a saved device has disappeared.
-                inner.controller.set_device(session.device_name());
-                inner.session = Some(session);
-            }
+            install_session(&state, generation, attempt, session).await;
             Ok(snapshot)
         }
         // A synchronous device-open failure is not a special case: route it through the
@@ -394,7 +480,7 @@ pub async fn player_stop(state: State<'_, PlayerState>) -> Result<Snapshot, Stri
         inner.request = None;
         (previous, inner.controller.snapshot())
     };
-    drop(previous);
+    drop_off_runtime(previous).await;
     Ok(snapshot)
 }
 
@@ -473,12 +559,15 @@ pub async fn player_set_device(
         Some(id) if !id.is_empty() => DeviceRequest::Specific(id),
         _ => DeviceRequest::SystemDefault,
     };
-    restart_for_device(&app, &state, request).map(|_| ())
+    restart_for_device(&app, &state, request).await.map(|_| ())
 }
 
 /// Restarts the active station against a newly selected output. A new controller generation
 /// invalidates every late event from the old source/output before teardown begins.
-fn restart_for_device(
+///
+/// The station keeps the extension it was proven to play on (via `known_extensions`), so a
+/// device switch does not cost a failed attempt on the other extension first.
+async fn restart_for_device(
     app: &AppHandle,
     state: &PlayerState,
     device: DeviceRequest,
@@ -490,9 +579,8 @@ fn restart_for_device(
             return Ok(inner.controller.snapshot());
         };
         let previous = inner.session.take();
-        let generation = inner.controller.play(request.station_id.clone(), now_ms());
+        let (generation, url) = inner.start_station(&request);
         let attempt = inner.begin_attempt();
-        let url = request.url_for(Controller::extension_for_attempt(0));
         let snapshot = inner.controller.snapshot();
         Some((
             previous,
@@ -509,23 +597,16 @@ fn restart_for_device(
     else {
         unreachable!();
     };
-    drop(previous);
+    drop_off_runtime(previous).await;
     let _ = app.emit("player-snapshot", initial_snapshot);
 
     let sink = Arc::new(TauriSink {
         app: app.clone(),
         attempt,
     }) as Arc<dyn EventSink>;
-    match start_session(generation, url, &device, settings, network, sink) {
+    match start_session_off_runtime(generation, url, device, settings, network, sink).await {
         Ok(session) => {
-            let snapshot = {
-                let mut inner = state.inner.lock().map_err(|_| "player state poisoned")?;
-                if inner.accepts_attempt(generation, attempt) {
-                    inner.controller.set_device(session.device_name());
-                    inner.session = Some(session);
-                }
-                inner.controller.snapshot()
-            };
+            let snapshot = install_session(state, generation, attempt, session).await;
             let _ = app.emit("player-snapshot", snapshot.clone());
             Ok(snapshot)
         }
@@ -539,9 +620,19 @@ fn restart_for_device(
     }
 }
 
-/// Polls the effective system default outside the callback. CPAL does not expose a portable
-/// default-device notification API; a bounded poll keeps this cross-platform and only
-/// reopens playback when the user explicitly chose "System default" and its id changed.
+/// Polls the effective system default outside the callback, while the user follows
+/// "System default" and something is playing. CPAL has no portable default-device
+/// notification API, so a bounded poll keeps this cross-platform.
+///
+/// What a change requires depends on the host:
+/// - **CoreAudio**: cpal builds the default device's stream on the system's DefaultOutput
+///   unit, which follows the default by itself (and reports `DeviceChanged`, now treated as
+///   informational). Restarting would only add a gap and a reconnect, so the poll merely
+///   updates the device name shown in the UI.
+/// - **WASAPI, PulseAudio/PipeWire, ALSA**: the stream is bound to the endpoint resolved
+///   when it opened, so playback is reopened on the new default.
+///
+/// Device enumeration runs on the blocking pool: on PulseAudio it is a server round trip.
 pub fn start_default_device_watcher(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
@@ -558,15 +649,37 @@ pub fn start_default_device_watcher(app: AppHandle) {
                     inner.session.as_ref().and_then(Session::device_id)
                 }
             };
-            let new_default = current.as_ref().and_then(|_| {
+            if current.is_none() {
+                continue;
+            }
+            let Ok(Some(new_default)) = tauri::async_runtime::spawn_blocking(|| {
                 list_output_devices()
                     .ok()
                     .and_then(|devices| devices.into_iter().find(|d| d.is_default))
-                    .map(|d| d.id)
-            });
-            let should_reopen = new_default.is_some() && new_default != current;
-            if should_reopen {
-                if let Err(e) = restart_for_device(&app, &state, DeviceRequest::SystemDefault) {
+            })
+            .await
+            else {
+                continue;
+            };
+            if cfg!(target_os = "macos") {
+                // Already rerouted by the OS; just keep the displayed device honest.
+                let snapshot = {
+                    let Ok(mut inner) = state.inner.lock() else {
+                        return;
+                    };
+                    let before = inner.controller.snapshot().revision;
+                    inner.controller.set_device(Some(new_default.name));
+                    let snapshot = inner.controller.snapshot();
+                    (snapshot.revision != before).then_some(snapshot)
+                };
+                if let Some(snapshot) = snapshot {
+                    let _ = app.emit("player-snapshot", snapshot);
+                }
+                continue;
+            }
+            if Some(&new_default.id) != current.as_ref() {
+                if let Err(e) = restart_for_device(&app, &state, DeviceRequest::SystemDefault).await
+                {
                     log::warn!("could not follow changed system audio device: {e}");
                 }
             }
@@ -741,6 +854,7 @@ mod tests {
             request: Some(request()),
             attempt_serial: 1,
             active_attempt: Some(1),
+            known_extensions: HashMap::new(),
         };
         (inner, generation)
     }
@@ -782,8 +896,8 @@ mod tests {
              scheduled retry - this must now schedule one",
         );
         assert!(
-            url.ends_with(".m3u8"),
-            "the next attempt should alternate the extension: {url}"
+            url.ends_with(".ts"),
+            "the first retry of a fresh .ts start stays on .ts: {url}"
         );
     }
 
@@ -887,9 +1001,54 @@ mod tests {
             request: None,
             attempt_serial: 1,
             active_attempt: Some(1),
+            known_extensions: HashMap::new(),
         };
         let (_snapshot, retry) =
             route_startup_failure(&mut inner, generation, "device busy".to_string());
         assert!(retry.is_none());
+    }
+
+    #[test]
+    fn a_station_restarts_on_the_extension_it_was_proven_to_play_on() {
+        let (mut inner, generation) = fresh_inner();
+        // .ts fails twice, .m3u8 plays.
+        for _ in 0..2 {
+            inner
+                .controller
+                .on_error(generation, ErrorClass::Transient, "x".to_string(), now_ms());
+        }
+        inner.controller.on_audible(generation, now_ms());
+        inner.sync_known_extension();
+
+        // Replaying the station (or a device switch) starts straight on .m3u8.
+        let request = inner.request.clone().unwrap();
+        let (_generation, url) = inner.start_station(&request);
+        assert!(
+            url.ends_with(".m3u8"),
+            "expected the proven extension first: {url}"
+        );
+
+        // A different station is unaffected.
+        let mut other = request.clone();
+        other.station_id = "other".to_string();
+        let (_generation, url) = inner.start_station(&other);
+        assert!(url.ends_with(".ts"), "{url}");
+    }
+
+    #[test]
+    fn a_known_extension_is_forgotten_once_the_controller_unpins_it() {
+        let (mut inner, generation) = fresh_inner();
+        inner.controller.prefer_extension(".m3u8");
+        inner.controller.on_audible(generation, now_ms());
+        inner.sync_known_extension();
+        assert_eq!(inner.known_extensions.get("1080037"), Some(&".m3u8"));
+
+        for _ in 0..2 {
+            inner
+                .controller
+                .on_error(generation, ErrorClass::Transient, "x".to_string(), now_ms());
+            inner.sync_known_extension();
+        }
+        assert_eq!(inner.known_extensions.get("1080037"), None);
     }
 }

@@ -57,6 +57,52 @@ impl std::fmt::Display for DeviceError {
 
 impl std::error::Error for DeviceError {}
 
+/// Runs `f` against the audio host.
+///
+/// On Linux the host is created once and reused. There, `cpal::default_host()` is not a
+/// cheap handle: the PulseAudio host spawns a thread and performs a fresh connection and
+/// auth handshake with the sound server on every call, and the default-device watcher used
+/// to do that every two seconds. A cached host can go stale (the Pulse/PipeWire server
+/// restarted), so any failure drops the cache and retries once against a fresh host.
+///
+/// Other platforms keep creating the host per call; it is lightweight there.
+fn with_host<T>(f: impl Fn(&cpal::Host) -> Result<T, DeviceError>) -> Result<T, DeviceError> {
+    #[cfg(target_os = "linux")]
+    {
+        match f(&host_cache::get()) {
+            Ok(value) => Ok(value),
+            Err(_) => {
+                host_cache::invalidate();
+                f(&host_cache::get())
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        f(&cpal::default_host())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod host_cache {
+    use std::sync::{Arc, Mutex};
+
+    static HOST: Mutex<Option<Arc<cpal::Host>>> = Mutex::new(None);
+
+    pub(super) fn get() -> Arc<cpal::Host> {
+        let mut slot = HOST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(slot.get_or_insert_with(|| Arc::new(cpal::default_host())))
+    }
+
+    pub(super) fn invalidate() {
+        *HOST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 fn describe(device: &cpal::Device, backend: &str, default_id: Option<&str>) -> DeviceDescriptor {
     let id = device.id().map(|i| i.to_string()).unwrap_or_default();
     let name = device
@@ -77,7 +123,10 @@ fn describe(device: &cpal::Device, backend: &str, default_id: Option<&str>) -> D
 /// A device that fails to describe itself is skipped rather than failing the whole list:
 /// one broken device must not make the picker unusable.
 pub fn list_output_devices() -> Result<Vec<DeviceDescriptor>, DeviceError> {
-    let host = cpal::default_host();
+    with_host(list_output_devices_on)
+}
+
+fn list_output_devices_on(host: &cpal::Host) -> Result<Vec<DeviceDescriptor>, DeviceError> {
     let backend = format!("{:?}", host.id());
     let default_id = host
         .default_output_device()
@@ -105,7 +154,13 @@ pub fn list_output_devices() -> Result<Vec<DeviceDescriptor>, DeviceError> {
 /// device was actually opened so the caller can tell the user without discarding their
 /// stored preference.
 pub fn resolve(request: &DeviceRequest) -> Result<(cpal::Device, DeviceDescriptor), DeviceError> {
-    let host = cpal::default_host();
+    with_host(|host| resolve_on(host, request))
+}
+
+fn resolve_on(
+    host: &cpal::Host,
+    request: &DeviceRequest,
+) -> Result<(cpal::Device, DeviceDescriptor), DeviceError> {
     let backend = format!("{:?}", host.id());
     let default_device = host.default_output_device();
     let default_id = default_device
