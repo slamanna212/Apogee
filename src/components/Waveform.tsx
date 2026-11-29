@@ -6,9 +6,6 @@ import { useSettingsStore } from '../stores/settingsStore';
 
 const BASELINE = 0.08;
 const REAL_LEVELS_STALE_MS = 1000;
-/** While stopped the bars are static; colors are re-read at this cadence so a theme or
- *  artwork-tint change still repaints them, without a permanent 60fps loop over silence. */
-const IDLE_REPAINT_MS = 250;
 
 interface WaveformProps {
   /** true while playback status is 'playing' */
@@ -20,20 +17,26 @@ interface WaveformProps {
   tint?: [string, string];
 }
 
-interface Geometry {
-  barWidth: number;
-  gap: number;
-  height: number;
-  width: number;
-  edgeInset: number;
+function geometry(size: 'md' | 'sm') {
+  return {
+    barWidth: size === 'sm' ? 2.5 : 3,
+    gap: size === 'sm' ? 2 : 3,
+    height: size === 'sm' ? 18 : 28,
+  };
 }
 
-function geometry(size: 'md' | 'sm', bands: number): Geometry {
-  const barWidth = size === 'sm' ? 2.5 : 3;
-  const gap = size === 'sm' ? 2 : 3;
-  const height = size === 'sm' ? 18 : 28;
-  const edgeInset = 2;
-  return { barWidth, gap, height, edgeInset, width: barWidth * bands + gap * (bands - 1) + edgeInset * 2 };
+/** A bar's CSS height for a 0..1 scale, snapped to whole device pixels so neither edge
+ *  lands on a fractional pixel at 125%/150% display scaling. */
+function barHeightPx(scale: number, height: number): string {
+  const dpr = window.devicePixelRatio || 1;
+  const devicePx = Math.max(1, Math.round(Math.max(0, Math.min(1, scale)) * height * dpr));
+  return `${devicePx / dpr}px`;
+}
+
+function barColor(tint: [string, string] | undefined, i: number, bands: number): string {
+  if (!tint) return 'var(--app-accent2)';
+  const t = bands > 1 ? i / (bands - 1) : 0;
+  return `color-mix(in srgb, ${tint[0]}, ${tint[1]} ${Math.round(t * 100)}%)`;
 }
 
 /**
@@ -42,26 +45,23 @@ function geometry(size: 'md' | 'sm', bands: number): Geometry {
  * (src-tauri/playback-core/src/analysis.rs), so the bars show what Apogee is
  * sending to the output device rather than everything the machine is playing.
  *
- * Rendered on a single canvas at device-pixel resolution. The bars used to be DOM
- * elements squashed with `transform: scaleY()`, which makes each one a compositor layer
- * rasterised at full height and then scaled. At fractional display scaling (125%/150%,
- * common on Windows) WebView2 left a thin full-height sliver at a layer edge - the line
- * at the visualizer's left edge. Drawing snapped rectangles into one canvas avoids layers
- * and fractional edges entirely, on every webview.
+ * Historical: this used to capture system audio through a loopback device,
+ * because mpv's af-metadata mechanism was tested and proven unable to expose
+ * more than one overall level (ffmpeg's amix/merge filters drop per-branch
+ * metadata). That capture path is gone, along with its permission requirements.
+ *
+ * Bars are sized with `height`, not `transform: scaleY()`. A scaled bar becomes its own
+ * compositor layer rasterised at full height, and at fractional display scaling WebView2
+ * left a thin full-height sliver at a layer edge (a line at the visualizer's left edge).
  *
  * Measured differences are expanded for readability at this small size. While
  * waiting for levels during playback, a breathing animation fills the gap.
  * Stopped playback parks the bars at their baseline.
  */
 export function Waveform({ active, bands = 8, size = 'md', tint }: WaveformProps) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  // Hidden probes resolve the tint (including var() references inherited from the rail,
-  // mid-transition) to concrete computed colors the canvas can paint with.
-  const startProbeRef = useRef<HTMLSpanElement | null>(null);
-  const endProbeRef = useRef<HTMLSpanElement | null>(null);
+  const barRefs = useRef<(HTMLDivElement | null)[]>([]);
   const realLevelsRef = useRef<number[] | null>(null);
   const lastRealAtRef = useRef(0);
-  const geo = geometry(size, bands);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -80,64 +80,15 @@ export function Waveform({ active, bands = 8, size = 'md', tint }: WaveformProps
   }, []);
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    const ctx = canvas?.getContext('2d');
-    if (!canvas || !ctx) return;
-    const { barWidth, gap, height, width, edgeInset } = geometry(size, bands);
-
-    /** Draws bars at the given 0..1 heights (already including BASELINE). Returns the
-     *  device-pixel bar heights, for diagnostics. */
-    function draw(scales: readonly number[]): number[] {
-      if (!canvas || !ctx) return [];
-      const dpr = window.devicePixelRatio || 1;
-      const pixelWidth = Math.max(1, Math.round(width * dpr));
-      const pixelHeight = Math.max(1, Math.round(height * dpr));
-      // Resizing also clears; it follows DPI changes such as a move to another monitor.
-      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
-        canvas.width = pixelWidth;
-        canvas.height = pixelHeight;
-      } else {
-        ctx.clearRect(0, 0, pixelWidth, pixelHeight);
-      }
-
-      const start = startProbeRef.current ? getComputedStyle(startProbeRef.current).color : '';
-      const end = endProbeRef.current ? getComputedStyle(endProbeRef.current).color : start;
-      const barPixels = Math.max(1, Math.round(barWidth * dpr));
-      const xOf = (i: number) => Math.round((edgeInset + i * (barWidth + gap)) * dpr);
-      if (bands > 1 && start !== end) {
-        const gradient = ctx.createLinearGradient(
-          xOf(0) + barPixels / 2, 0, xOf(bands - 1) + barPixels / 2, 0,
-        );
-        gradient.addColorStop(0, start);
-        gradient.addColorStop(1, end);
-        ctx.fillStyle = gradient;
-      } else {
-        ctx.fillStyle = start;
-      }
-
-      const minHeight = Math.min(barPixels, pixelHeight);
-      const heights: number[] = [];
-      for (let i = 0; i < bands; i++) {
-        const scale = Math.max(0, Math.min(1, scales[i] ?? BASELINE));
-        const h = Math.max(minHeight, Math.round(scale * pixelHeight));
-        const x = xOf(i);
-        const y = Math.round((pixelHeight - h) / 2);
-        const radius = Math.min(barPixels / 2, h / 2);
-        ctx.beginPath();
-        if (typeof ctx.roundRect === 'function') ctx.roundRect(x, y, barPixels, h, radius);
-        else ctx.rect(x, y, barPixels, h);
-        ctx.fill();
-        heights.push(h);
-      }
-      return heights;
-    }
-
-    const parked = Array<number>(bands).fill(BASELINE);
+    // While stopped there's nothing to animate - park every bar at BASELINE
+    // once and don't schedule a permanent 60fps rAF loop over silence. The
+    // effect re-runs when `active` flips, restarting the loop on playback.
+    const { height } = geometry(size);
     if (!active) {
-      // Nothing to animate while stopped; just keep the parked bars' colors current.
-      draw(parked);
-      const timer = window.setInterval(() => draw(parked), IDLE_REPAINT_MS);
-      return () => window.clearInterval(timer);
+      barRefs.current.forEach((el) => {
+        if (el) el.style.height = barHeightPx(BASELINE, height);
+      });
+      return;
     }
 
     let raf: number;
@@ -145,7 +96,6 @@ export function Waveform({ active, bands = 8, size = 'md', tint }: WaveformProps
     let previous = start;
     let lastDiagnostic = start;
     const displayed = Array<number>(bands).fill(0);
-    const scales = Array<number>(bands).fill(BASELINE);
 
     function tick(now: number) {
       const t = (now - start) / 1000;
@@ -157,31 +107,35 @@ export function Waveform({ active, bands = 8, size = 'md', tint }: WaveformProps
         ? spectrumDisplayLevels(realLevels, bands)
         : null;
 
-      for (let i = 0; i < bands; i++) {
+      barRefs.current.forEach((el, i) => {
+        if (!el) return;
         let amplitude = 0;
         if (targets) {
           amplitude = targets[i];
         } else {
-          // No levels yet (buffering, or the analysis has not produced a window).
+          // No real capture backend available yet on this platform/session.
           const phase = i * 0.7;
           const speed = 1 + (i % 3) * 0.25;
           amplitude = 0.3 + 0.25 * ((Math.sin(t * speed * 4 + phase) + 1) / 2);
         }
         // A quick rise preserves transients. Time-based easing keeps movement
-        // consistent across refresh rates.
+        // consistent across refresh rates without a continually retargeted CSS transition.
         const tau = amplitude > displayed[i] ? 0.025 : 0.12;
         displayed[i] += (amplitude - displayed[i]) * (1 - Math.exp(-elapsed / tau));
-        scales[i] = BASELINE + displayed[i] * (1 - BASELINE);
-      }
-      const heights = draw(scales);
+        el.style.height = barHeightPx(BASELINE + displayed[i] * (1 - BASELINE), height);
+      });
 
       if (now - lastDiagnostic >= 5000 && useSettingsStore.getState().settings.verboseLogging) {
         lastDiagnostic = now;
+        // Read geometry only during diagnostics, after all bar writes. This
+        // distinguishes saturated input from a host webview rendering problem.
         void logDebug(`spectrum display: ${JSON.stringify({
           size, bands, fresh: hasFreshLevels, levels: realLevels, targets,
-          devicePixelRatio: window.devicePixelRatio,
-          canvas: canvas ? { width: canvas.width, height: canvas.height } : null,
-          barHeightsPx: heights,
+          bars: barRefs.current.map((el) => el ? {
+            height: el.style.height,
+            layoutHeight: el.offsetHeight,
+            renderedHeight: el.getBoundingClientRect().height,
+          } : null),
         })}`).catch(() => {});
       }
 
@@ -191,18 +145,39 @@ export function Waveform({ active, bands = 8, size = 'md', tint }: WaveformProps
     return () => cancelAnimationFrame(raf);
   }, [active, bands, size]);
 
-  const startColor = tint ? tint[0] : 'var(--app-accent2)';
-  const endColor = tint ? tint[1] : startColor;
+  const { barWidth, gap, height } = geometry(size);
+  // Leave room around the bars so edge pixels do not sit on the visualizer's raster
+  // boundary in WebView2, including at fractional DPI.
+  const edgeInset = 2;
 
   return (
-    <div style={{ position: 'relative', width: geo.width, height: geo.height, flex: 'none' }}>
-      <canvas
-        ref={canvasRef}
-        aria-hidden="true"
-        style={{ display: 'block', width: geo.width, height: geo.height }}
-      />
-      <span ref={startProbeRef} aria-hidden="true" style={{ display: 'none', color: startColor }} />
-      <span ref={endProbeRef} aria-hidden="true" style={{ display: 'none', color: endColor }} />
+    <div
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap,
+        height,
+        width: barWidth * bands + gap * (bands - 1) + edgeInset * 2,
+        paddingInline: edgeInset,
+        boxSizing: 'border-box',
+        flex: 'none',
+      }}
+    >
+      {Array.from({ length: bands }).map((_, i) => (
+        <div
+          key={i}
+          ref={(el) => {
+            barRefs.current[i] = el;
+          }}
+          style={{
+            width: barWidth,
+            flex: 'none',
+            height: barHeightPx(BASELINE, height),
+            borderRadius: barWidth,
+            background: barColor(tint, i, bands),
+          }}
+        />
+      ))}
     </div>
   );
 }
