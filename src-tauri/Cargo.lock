@@ -451,6 +451,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "broadcast-bitstream"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c54849126acbcc0d6015be0f27a1fad2bf99a1d67117eb80c95a6c63343d706"
+dependencies = [
+ "broadcast-core",
+ "memchr",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "broadcast-common"
 version = "9.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -459,6 +470,12 @@ dependencies = [
  "hex",
  "libm",
 ]
+
+[[package]]
+name = "broadcast-core"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f96aea15e982d130f55daeaaf2eb9aa14a532b0e3cc0b74cb5df3d50727bbf1"
 
 [[package]]
 name = "broadcast-hls"
@@ -733,11 +750,12 @@ dependencies = [
 
 [[package]]
 name = "container-probe"
-version = "0.1.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c65eee8e5d6d20324f74d9588aa510be901e5be77a21b44b71758a75fecc743"
+checksum = "361102c1075c6390d3061227ebfd24363e87264de2fcb23fd35032750806ee56"
 dependencies = [
- "broadcast-common",
+ "broadcast-bitstream",
+ "broadcast-core",
 ]
 
 [[package]]
@@ -1379,7 +1397,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3801,7 +3819,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4144,7 +4162,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4201,7 +4219,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5435,10 +5453,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6245,7 +6263,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
