@@ -22,7 +22,7 @@
     "@mantine/core": "9.8.2",
     "@mantine/hooks": "9.8.2",
     "@mantine/notifications": "9.8.2",
-    "@tabler/icons-react": "3.52.0",
+    "@tabler/icons-react": "3.54.0",
     "@tanstack/react-virtual": "3.14.26",
     "@tauri-apps/api": "2.12.5",
     "@tauri-apps/plugin-dialog": "2.8.4",
